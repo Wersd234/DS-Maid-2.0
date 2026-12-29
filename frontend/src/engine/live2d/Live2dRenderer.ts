@@ -14,6 +14,7 @@ import type {
   IdleTarget,
   MoodType,
 } from "../../types/protocol";
+import { ensureCubism4ColorPatch } from "./cubism4ColorPatch";
 
 // The Cubism 4 runtime resolves its ticker through this class. The application
 // below uses the same shared ticker, so `app.ticker.stop()` also stops the
@@ -301,6 +302,7 @@ export class Live2dRenderer implements IAvatarRenderer {
     this.modelDirUrl = getModelDirectoryUrl(this.encodedModelUrl);
 
     try {
+      ensureCubism4ColorPatch();
       this.reportProgress(5);
       const width = Math.max(
         container.clientWidth || window.innerWidth || 1,
