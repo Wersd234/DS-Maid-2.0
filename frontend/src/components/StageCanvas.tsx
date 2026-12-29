@@ -13,7 +13,6 @@ import { apiClient } from "../services/apiClient";
 import type {
   AssetsListResponse,
   EcoReason,
-  RenderMode,
 } from "../types/protocol";
 import { wsClient } from "../services/wsClient";
 
@@ -110,6 +109,41 @@ function findRoomGlbUrl(assets: AssetsListResponse): string | null {
 }
 
 /**
+ * Pick the Live2D settings file discovered from `/api/assets/list`. The
+ * bundled `DeepSeek免费公皮` pack is preferred, then any model whose filename
+ * contains `大肥鱼`, and finally the first `.model3.json` found.
+ */
+function findLive2dModelUrl(
+  assets: AssetsListResponse,
+): string | null {
+  const items = Array.isArray(assets.items) ? assets.items : [];
+  const candidates = items.filter(
+    (item) =>
+      item.category === "live2d" &&
+      item.path.toLowerCase().endsWith(".model3.json"),
+  );
+  const preferred =
+    candidates.find((item) =>
+      item.path.includes("DeepSeek免费公皮"),
+    ) ??
+    candidates.find((item) =>
+      item.path.toLowerCase().includes("大肥鱼.model3.json"),
+    ) ??
+    candidates[0];
+  if (preferred) {
+    return preferred.url || `/assets-static/${preferred.path}`;
+  }
+
+  const paths = Array.isArray(assets.live2d)
+    ? assets.live2d
+    : [];
+  const path = paths.find((value) =>
+    value.toLowerCase().endsWith(".model3.json"),
+  );
+  return path ? `/assets-static/${path}` : null;
+}
+
+/**
  * When display_eco.active_room_glb is empty, probe the asset API for the
  * bundled room.glb. Any failure keeps the procedural nautical room fallback.
  */
@@ -154,25 +188,42 @@ function describeInteraction(target: string): string {
   }
 }
 
-function StageLoadingBar({ progress }: { progress: number }) {
+function StageLoadingBar({
+  progress,
+  variant = "vrm",
+}: {
+  progress: number;
+  variant?: "vrm" | "live2d";
+}) {
   const percent = Math.max(0, Math.min(100, Math.round(progress)));
   const ready = percent >= 100;
+  const live2d = variant === "live2d";
   return (
     <div
       className="stage-loading"
       role="status"
       aria-live="polite"
-      aria-label="正在加载航海小屋场景"
+      aria-label={
+        live2d
+          ? "正在加载 Live2D 鲸鱼娘"
+          : "正在加载航海小屋场景"
+      }
     >
       <div className="stage-loading-card">
         <div className="stage-loading-eyebrow">
           <span className="stage-loading-chevron" aria-hidden="true">
             ✦
           </span>
-          COMPASS ROOM
+          {live2d ? "LIVE2D · CUBISM 4/5" : "COMPASS ROOM"}
         </div>
         <p className="stage-loading-title">
-          {ready ? "航海小屋已点亮" : "正在布置航海小屋…"}
+          {live2d
+            ? ready
+              ? "大肥鱼已就位"
+              : "正在唤醒大肥鱼…"
+            : ready
+              ? "航海小屋已点亮"
+              : "正在布置航海小屋…"}
         </p>
         <div
           className="stage-loading-track"
@@ -187,7 +238,11 @@ function StageLoadingBar({ progress }: { progress: number }) {
           />
         </div>
         <div className="stage-loading-meta">
-          <span>蓝鲸 · 木屋 · 昼夜光影</span>
+          <span>
+            {live2d
+              ? "鲸鱼娘 · 呼吸 · 眨眼 · 口型"
+              : "蓝鲸 · 木屋 · 昼夜光影"}
+          </span>
           <span className="stage-loading-percent">{percent}%</span>
         </div>
       </div>
@@ -195,24 +250,15 @@ function StageLoadingBar({ progress }: { progress: number }) {
   );
 }
 
-function StageModeHint({
-  mode,
-}: {
-  mode: Extract<RenderMode, "live2d" | "minimal">;
-}) {
-  const live2d = mode === "live2d";
+function StageModeHint() {
   return (
     <div className="stage-mode-hint" role="status">
       <span className="stage-mode-eyebrow">
-        {live2d ? "LIVE2D · BACKGROUND" : "MINIMAL · STATIC"}
+        MINIMAL · STATIC
       </span>
-      <p className="stage-mode-title">
-        {live2d ? "零冲突动态背景已就绪" : "极简对话模式"}
-      </p>
+      <p className="stage-mode-title">极简对话模式</p>
       <p className="stage-mode-text">
-        {live2d
-          ? "动态航海小屋背景层运行中；上层透明 Live2D 画布槽位已预留。聊天、语音与节能逻辑不受影响。"
-          : "已关闭 3D / Live2D 渲染，仅保留静态背景与对话界面。"}
+        已关闭 3D / Live2D 渲染，仅保留静态背景与对话界面。
       </p>
     </div>
   );
@@ -401,18 +447,6 @@ export default function StageCanvas() {
       container.replaceChildren();
     };
 
-    if (renderMode === "live2d") {
-      setPhase("live2d");
-      return cleanup;
-    }
-    if (renderMode === "minimal") {
-      setPhase("minimal");
-      return cleanup;
-    }
-
-    setPhase("loading");
-    setProgress(0);
-
     const showInteraction = (target: string) => {
       setInteraction({
         id: Date.now(),
@@ -427,6 +461,164 @@ export default function StageCanvas() {
         setInteraction(null);
       }, 3_600);
     };
+
+    if (renderMode === "live2d") {
+      setPhase("loading");
+      setProgress(0);
+
+      const setupLive2d = async () => {
+        let renderer: IAvatarRenderer | null = null;
+        try {
+          if (
+            typeof window.Live2DCubismCore === "undefined"
+          ) {
+            throw new Error(
+              "Live2D Cubism Core 未加载：请确认 frontend/public/libs/live2dcubismcore.min.js 已就位并刷新页面。",
+            );
+          }
+
+          const assets = await apiClient.getAssetsList();
+          if (cancelled) {
+            return;
+          }
+          const live2dModelUrl = findLive2dModelUrl(assets);
+          if (!live2dModelUrl) {
+            throw new Error(
+              "未发现可用的 Live2D 模型：请将包含 .model3.json 的模型文件夹放入 data/assets/live2d/。",
+            );
+          }
+
+          const module = await import(
+            "../engine/live2d/Live2dRenderer"
+          );
+          if (cancelled) {
+            return;
+          }
+
+          const live2dRenderer = new module.Live2dRenderer();
+          renderer = live2dRenderer;
+          await live2dRenderer.mount(container, {
+            modelUrl: live2dModelUrl,
+            roomOrBgUrl: null,
+            targetFps: targetFpsRef.current,
+            avatarBinding: DEFAULT_AVATAR_BINDING,
+            onLoadProgress: (pct) => {
+              if (!cancelled) {
+                setProgress(
+                  Math.max(0, Math.min(100, Math.round(pct))),
+                );
+              }
+            },
+            onInteract: (target) => {
+              if (!cancelled) {
+                showInteraction(target);
+              }
+            },
+          });
+
+          if (cancelled) {
+            live2dRenderer.dispose();
+            return;
+          }
+
+          rendererRef.current = live2dRenderer;
+          live2dRenderer.setTargetFps(targetFpsRef.current);
+          if (
+            useAppStore.getState().ecoMode === "eco_sleep"
+          ) {
+            let frame: string | null = null;
+            try {
+              frame = live2dRenderer.pauseForEco();
+            } catch (error) {
+              console.warn(
+                "[StageCanvas] pauseForEco failed",
+                error,
+              );
+            }
+            useAppStore
+              .getState()
+              .applyEcoState(
+                "eco_sleep",
+                useAppStore.getState().ecoReason ?? "manual",
+                frame,
+              );
+          }
+
+          // Forward the current semantic state and keep forwarding changes.
+          const chat = useChatStore.getState();
+          live2dRenderer.applyState({
+            mood: chat.mood,
+            action: chat.action,
+            speaking: chat.speaking,
+            idleTarget: chat.idleTarget,
+          });
+          live2dRenderer.setLipSyncLevel(chat.lipSyncLevel);
+
+          unsubscribeChat = useChatStore.subscribe(
+            (state, previousState) => {
+              if (
+                state.mood !== previousState.mood ||
+                state.action !== previousState.action ||
+                state.speaking !== previousState.speaking ||
+                state.idleTarget !== previousState.idleTarget
+              ) {
+                rendererRef.current?.applyState({
+                  mood: state.mood,
+                  action: state.action,
+                  speaking: state.speaking,
+                  idleTarget: state.idleTarget,
+                });
+              }
+              if (
+                state.lipSyncLevel !==
+                previousState.lipSyncLevel
+              ) {
+                rendererRef.current?.setLipSyncLevel(
+                  state.lipSyncLevel,
+                );
+              }
+            },
+          );
+
+          setPhase("ready");
+          setProgress(100);
+          progressTimerRef.current = window.setTimeout(() => {
+            progressTimerRef.current = null;
+            if (!cancelled) {
+              setProgress(null);
+            }
+          }, 700);
+        } catch (error) {
+          renderer?.dispose();
+          if (rendererRef.current === renderer) {
+            rendererRef.current = null;
+          }
+          if (!cancelled) {
+            console.error(
+              "[StageCanvas] Live2D 加载失败",
+              error,
+            );
+            setPhase("error");
+            setProgress(null);
+            setErrorMessage(
+              error instanceof Error
+                ? error.message
+                : "Live2D 初始化失败，动态航海小屋背景仍可正常使用。",
+            );
+          }
+        }
+      };
+
+      void setupLive2d();
+      return cleanup;
+    }
+    if (renderMode === "minimal") {
+      setPhase("minimal");
+      return cleanup;
+    }
+
+    setPhase("loading");
+    setProgress(0);
 
     const setup = async () => {
       let renderer: IAvatarRenderer | null = null;
@@ -595,12 +787,16 @@ export default function StageCanvas() {
       )}
       <div ref={containerRef} className="stage-canvas-host" />
 
-      {renderMode === "vrm" && progress !== null && phase !== "error" ? (
-        <StageLoadingBar progress={progress} />
+      {(renderMode === "vrm" || renderMode === "live2d") &&
+      progress !== null &&
+      phase !== "error" ? (
+        <StageLoadingBar
+          progress={progress}
+          variant={renderMode === "live2d" ? "live2d" : "vrm"}
+        />
       ) : null}
 
-      {renderMode === "live2d" ? <StageModeHint mode="live2d" /> : null}
-      {renderMode === "minimal" ? <StageModeHint mode="minimal" /> : null}
+      {renderMode === "minimal" ? <StageModeHint /> : null}
 
       {renderMode === "vrm" && phase === "error" ? (
         <div className="stage-fallback-card" role="alert">
@@ -613,7 +809,23 @@ export default function StageCanvas() {
         </div>
       ) : null}
 
-      {renderMode === "vrm" && interaction ? (
+      {renderMode === "live2d" && phase === "error" ? (
+        <div className="stage-fallback-card" role="alert">
+          <span className="stage-mode-eyebrow">
+            LIVE2D · STANDBY
+          </span>
+          <p className="stage-mode-title">
+            大肥鱼暂时没能睁开眼
+          </p>
+          <p className="stage-mode-text">
+            动态航海小屋背景仍可正常使用，聊天与语音不受影响。
+            {errorMessage ? `（${errorMessage}）` : ""}
+          </p>
+        </div>
+      ) : null}
+
+      {(renderMode === "vrm" || renderMode === "live2d") &&
+      interaction ? (
         <div
           className="stage-interact-bubble"
           role="status"
