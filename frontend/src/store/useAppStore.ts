@@ -1,6 +1,7 @@
 import { create } from "zustand";
 
 import type { EcoController } from "../engine/EcoController";
+import type { IAvatarRenderer } from "../engine/IAvatarRenderer";
 import { apiClient, getErrorMessage } from "../services/apiClient";
 import { wsClient, type WsConnectionState } from "../services/wsClient";
 import type {
@@ -40,6 +41,8 @@ export interface AppState {
   ecoStaticFrame: string | null;
   /** Stage-owned controller; null until StageCanvas mounts it. */
   ecoController: EcoController | null;
+  /** Active Live2D renderer; null in minimal mode or while loading. */
+  avatarRenderer: IAvatarRenderer | null;
   /** ISO timestamp from GET /api/health or POST /api/proactive/dnd. */
   dndUntil: string | null;
   /** Latest Ezviz presence update (used by the EcoController in T07). */
@@ -56,6 +59,7 @@ export interface AppActions {
   setRenderMode: (mode: RenderMode) => void;
   attachEcoController: (controller: EcoController) => void;
   detachEcoController: (controller: EcoController) => void;
+  setAvatarRenderer: (renderer: IAvatarRenderer | null) => void;
   /** Mirror a controller transition into the UI without sending a frame. */
   applyEcoState: (
     ecoMode: EcoMode,
@@ -88,6 +92,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   ecoReason: null,
   ecoStaticFrame: null,
   ecoController: null,
+  avatarRenderer: null,
   dndUntil: null,
   presence: null,
   toast: null,
@@ -169,6 +174,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
     if (get().ecoController === controller) {
       set({ ecoController: null });
     }
+  },
+
+  setAvatarRenderer: (renderer) => {
+    if (get().avatarRenderer === renderer) {
+      return;
+    }
+    set({ avatarRenderer: renderer });
   },
 
   applyEcoState: (ecoMode, reason, staticFrame) => {

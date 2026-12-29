@@ -102,6 +102,12 @@ def test_settings_defaults_encryption_mask_and_hot_refresh(
             "masked": "",
         }
         assert body["display_eco"]["render_mode"] == "live2d"
+        legacy_mode = client.put(
+            "/api/settings/display_eco",
+            json={"render_mode": "vrm"},
+        )
+        assert legacy_mode.status_code == 200
+        assert legacy_mode.json()["render_mode"] == "live2d"
         assert body["audio"]["wake_words"] == ["大肥鱼", "DS", "DeepSeek"]
         assert body["vision"]["sample_interval_sec"] == 15
 
@@ -545,6 +551,14 @@ def test_assets_list_recursive_and_upload_security(tmp_path: Path) -> None:
     moc3_bytes = b"moc3-internal-bytes"
     (model_dir / "大肥鱼.model3.json").write_bytes(model3_bytes)
     (model_dir / "大肥鱼.moc3").write_bytes(moc3_bytes)
+    exp3_dir = model_dir / "Exp3"
+    animation_dir = model_dir / "Animation"
+    exp3_dir.mkdir()
+    animation_dir.mkdir()
+    (exp3_dir / "兔牙.exp3.json").write_bytes(b'{"Parameters":[]}')
+    (animation_dir / "IDLE.motion3.json").write_bytes(
+        b'{"Meta":{"Duration":1.0}}'
+    )
     (live2d_dir / "room_concept.png").write_bytes(b"png-background")
     (live2d_dir / "night.webm").write_bytes(b"webm-background")
     (room_dir / "extra_room.glb").write_bytes(b"room-glb")
@@ -560,6 +574,18 @@ def test_assets_list_recursive_and_upload_security(tmp_path: Path) -> None:
             "live2d/DeepSeek免费公皮/DeepSeek/大肥鱼.model3.json"
             in assets_body["live2d"]
         )
+        live2d_item = next(
+            item
+            for item in assets_body["items"]
+            if item["category"] == "live2d"
+            and item["path"].endswith("大肥鱼.model3.json")
+        )
+        assert live2d_item["expressions"] == [
+            "live2d/DeepSeek免费公皮/DeepSeek/Exp3/兔牙.exp3.json"
+        ]
+        assert live2d_item["motions"] == [
+            "live2d/DeepSeek免费公皮/DeepSeek/Animation/IDLE.motion3.json"
+        ]
         assert (model_dir / "大肥鱼.model3.json").read_bytes() == model3_bytes
         assert (model_dir / "大肥鱼.moc3").read_bytes() == moc3_bytes
         assert "live2d/room_concept.png" in assets_body["backgrounds"]

@@ -23,10 +23,16 @@ import json
 import logging
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Any, Final
+from typing import Any, Final, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+)
 
 from app.config import Settings
 from app.core.crypto import (
@@ -109,7 +115,7 @@ class LlmSection(_StrictModel):
 
 
 class DisplayEcoSection(_StrictModel):
-    render_mode: str
+    render_mode: Literal["live2d", "minimal"] = "live2d"
     active_vrm_file: str | None = None
     active_room_glb: str | None = None
     active_live2d_model: str | None = None
@@ -125,6 +131,13 @@ class DisplayEcoSection(_StrictModel):
     eco_hidden_delay_sec: int = Field(ge=0)
     eco_idle_timeout_min: int = Field(ge=0)
     eco_away_timeout_min: int = Field(ge=0)
+
+    @field_validator("render_mode", mode="before")
+    @classmethod
+    def _normalize_render_mode(cls, value: Any) -> Any:
+        if value == "vrm":
+            return "live2d"
+        return value
 
 
 class PersonaSection(_StrictModel):

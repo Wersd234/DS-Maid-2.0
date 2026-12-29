@@ -11,7 +11,8 @@
 import type { IdleTarget } from "../../types/protocol";
 
 const SOURCE_ASPECT = 1536 / 864;
-const BASE_SCALE = 1.06;
+const BASE_SCALE = 1.42;
+const OBJECT_POSITION_Y = 0.48;
 const FOCUS_SCALE_BONUS = 0.012;
 const MAX_PARALLAX_PX = 8;
 const FRAME_INTERVAL_MS = 50;
@@ -446,7 +447,7 @@ export class BgEffectsCanvasEngine {
     if (this.width / this.height > this.sourceAspect) {
       const renderedWidth = this.height * this.sourceAspect;
       return {
-        x: (this.width - renderedWidth) / 2,
+        x: (this.width - renderedWidth) * 0.5,
         y: 0,
         width: renderedWidth,
         height: this.height,
@@ -455,7 +456,9 @@ export class BgEffectsCanvasEngine {
     const renderedHeight = this.width / this.sourceAspect;
     return {
       x: 0,
-      y: (this.height - renderedHeight) / 2,
+      y:
+        (this.height - renderedHeight) *
+        OBJECT_POSITION_Y,
       width: this.width,
       height: renderedHeight,
     };

@@ -1,6 +1,7 @@
 import * as PIXI from "pixi.js";
 import {
   Live2DModel,
+  MotionPriority,
   type Cubism4InternalModel,
 } from "pixi-live2d-display/cubism4";
 
@@ -8,6 +9,10 @@ import type {
   AvatarMountOptions,
   AvatarRenderState,
   IAvatarRenderer,
+  Live2dAccessoryName,
+  Live2dBodySize,
+  Live2dMotionPreset,
+  Live2dWardrobeState,
 } from "../IAvatarRenderer";
 import type {
   ActionType,
@@ -34,6 +39,9 @@ const BLINK_DURATION_MS = 300;
 const MAX_DRIVER_DT_MS = 100;
 const IDLE_SHIFT_LIMIT = 0.03;
 const CLICK_REACTION_MS = 1_100;
+const DEFAULT_MOTION_DURATION_SEC = 1.2;
+const GRASS_EASTER_EGG_MIN_MS = 25_000;
+const GRASS_EASTER_EGG_MAX_MS = 55_000;
 
 const IDLE_SHIFT_TARGETS: Record<Exclude<IdleTarget, null>, number> = {
   window: -0.025,
@@ -42,21 +50,83 @@ const IDLE_SHIFT_TARGETS: Record<Exclude<IdleTarget, null>, number> = {
   bed: -0.025,
 };
 
-const EXPRESSION_CANDIDATES: Record<
+const MOOD_EXPRESSION_CANDIDATES: Record<
   MoodType,
   readonly string[]
 > = {
   normal: [],
-  happy: ["兔牙", "爱心眼", "脸红"],
-  thinking: ["单片眼镜", "加载", "圈圈眼"],
+  happy: ["兔牙", "＞＜", "脸红", "爱心眼"],
+  thinking: ["加载", "圈圈眼"],
   worried: ["流冷汗", "流泪", "屑屑眼"],
-  pout: ["＞＜", "黑脸", "圈圈眼"],
-  sleepy: ["圈圈眼", "加载", "屑屑眼"],
+  pout: ["屑屑眼", "黑脸", "＞＜"],
+  sleepy: ["圈圈眼", "加载"],
+};
+
+const BODY_SIZES: readonly Live2dBodySize[] = [
+  "默认体型",
+  "体型1",
+  "体型2",
+];
+
+const ACCESSORY_GLASSES: readonly Live2dAccessoryName[] = [
+  "黑框眼镜",
+  "单片眼镜",
+];
+
+const ACCESSORY_SWITCHES: readonly Live2dAccessoryName[] = [
+  "尾巴开关",
+  "裙子切换",
+  "胸口衣服",
+  "脱鞋",
+  "钢盆",
+];
+
+const ACCESSORY_EXPRESSIONS: readonly string[] = [
+  ...ACCESSORY_GLASSES,
+  ...ACCESSORY_SWITCHES,
+  ...BODY_SIZES,
+  "前倾",
+];
+
+const MOTION_GROUP_FILES: Readonly<
+  Record<string, readonly string[]>
+> = {
+  Idle: ["IDLE.motion3.json"],
+  Wave: ["默认手切举手.motion3.json", "举手切默认手.motion3.json"],
+  Finger: [
+    "竖手指切出来动画.motion3.json",
+    "竖手指切回默认.motion3.json",
+  ],
+  Grass: [
+    "狗尾草切换出来.motion3.json",
+    "狗尾草切回默认手.motion3.json",
+  ],
+  Detach: ["脱捕.motion3.json"],
+};
+
+const MOTION_PRESETS: Readonly<
+  Record<
+    Live2dMotionPreset,
+    { group: string; steps: number; lean: boolean }
+  >
+> = {
+  wave: { group: "Wave", steps: 2, lean: false },
+  finger: { group: "Finger", steps: 2, lean: false },
+  grass: { group: "Grass", steps: 2, lean: false },
+  detach: { group: "Detach", steps: 1, lean: false },
 };
 
 interface ExpressionParameter {
   id: string;
   value: number;
+}
+
+interface MotionSequence {
+  group: string;
+  stepIndex: number;
+  steps: number;
+  startedAt: number;
+  lean: boolean;
 }
 
 interface ActionOffsets {
@@ -167,28 +237,36 @@ function parseExpressionParameters(
   return parameters;
 }
 
-function parseVtubeExpressionNames(data: unknown): Set<string> {
-  const names = new Set<string>();
-  if (!isRecord(data) || !Array.isArray(data.Hotkeys)) {
-    return names;
+function getFileName(path: string): string {
+  const slashIndex = path.lastIndexOf("/");
+  return slashIndex >= 0 ? path.slice(slashIndex + 1) : path;
+}
+
+function getExpressionNameFromPath(path: string): string {
+  const fileName = getFileName(path);
+  if (fileName.toLowerCase().endsWith(".exp3.json")) {
+    return fileName.slice(0, -".exp3.json".length);
   }
-  for (const raw of data.Hotkeys) {
-    if (!isRecord(raw)) {
-      continue;
-    }
-    if (raw.Action !== "ToggleExpression") {
-      continue;
-    }
-    const file = raw.File;
-    if (
-      typeof file !== "string" ||
-      !file.toLowerCase().endsWith(".exp3.json")
-    ) {
-      continue;
-    }
-    names.add(file.slice(0, -".exp3.json".length));
+  return fileName;
+}
+
+function parseMotionDuration(data: unknown): number {
+  if (!isRecord(data) || !isRecord(data.Meta)) {
+    return DEFAULT_MOTION_DURATION_SEC;
   }
-  return names;
+  const duration = data.Meta.Duration;
+  if (
+    typeof duration === "number" &&
+    Number.isFinite(duration) &&
+    duration > 0
+  ) {
+    return duration;
+  }
+  return DEFAULT_MOTION_DURATION_SEC;
+}
+
+function encodeAssetUrl(relativePath: string): string {
+  return encodePathSegments(`/assets-static/${relativePath}`);
 }
 
 function randomBlinkInterval(): number {
@@ -196,6 +274,26 @@ function randomBlinkInterval(): number {
     BLINK_INTERVAL_MIN_MS +
     Math.random() * (BLINK_INTERVAL_MAX_MS - BLINK_INTERVAL_MIN_MS)
   );
+}
+
+function randomGrassInterval(): number {
+  return (
+    GRASS_EASTER_EGG_MIN_MS +
+    Math.random() *
+      (GRASS_EASTER_EGG_MAX_MS - GRASS_EASTER_EGG_MIN_MS)
+  );
+}
+
+function findMotionTarget(
+  fileName: string,
+): { group: string; index: number } | null {
+  for (const [group, files] of Object.entries(MOTION_GROUP_FILES)) {
+    const index = files.indexOf(fileName);
+    if (index >= 0) {
+      return { group, index };
+    }
+  }
+  return null;
 }
 
 export class Live2dRenderer implements IAvatarRenderer {
@@ -216,6 +314,8 @@ export class Live2dRenderer implements IAvatarRenderer {
 
   private encodedModelUrl = "";
   private modelDirUrl = "";
+  private live2dExpressions: readonly string[] = [];
+  private live2dMotions: readonly string[] = [];
   private interactCallback: AvatarMountOptions["onInteract"];
   private progressCallback: AvatarMountOptions["onLoadProgress"];
 
@@ -254,9 +354,19 @@ export class Live2dRenderer implements IAvatarRenderer {
   >();
   private expressionTargets = new Map<string, number>();
   private expressionCurrent = new Map<string, number>();
-  private expressionDiscoveryPromise: Promise<Set<string>> | null =
-    null;
-  private discoveredExpressionNames: Set<string> | null = null;
+  private injectedExpressionNames = new Set<string>();
+  private expressionFiles = new Map<string, string>();
+  private motionDurations = new Map<string, number[]>();
+  private motionSequence: MotionSequence | null = null;
+  private nextGrassAt = 0;
+
+  private activeAccessories = new Set<string>(["默认体型"]);
+  private bodySize: Live2dBodySize = "默认体型";
+  private accessoryParameterIds = new Set<string>();
+  private accessoryPreloadStarted = false;
+  private leanActive = false;
+  private emotionOverride: string | null = null;
+  private expressionRequestId = 0;
 
   private pointerMoveHandler:
     | ((event: PointerEvent) => void)
@@ -300,6 +410,8 @@ export class Live2dRenderer implements IAvatarRenderer {
     this.progressCallback = options.onLoadProgress;
     this.encodedModelUrl = encodePathSegments(options.modelUrl);
     this.modelDirUrl = getModelDirectoryUrl(this.encodedModelUrl);
+    this.live2dExpressions = options.live2dExpressions ?? [];
+    this.live2dMotions = options.live2dMotions ?? [];
 
     try {
       ensureCubism4ColorPatch();
@@ -339,7 +451,13 @@ export class Live2dRenderer implements IAvatarRenderer {
       this.mounted = true;
       this.reportProgress(20);
 
-      const model = await Live2DModel.from(this.encodedModelUrl, {
+      const modelSettings = await this.buildModelSettings();
+      if (this.disposed) {
+        return;
+      }
+      this.reportProgress(50);
+
+      const model = await Live2DModel.from(modelSettings, {
         autoInteract: false,
       });
       if (this.disposed) {
@@ -353,13 +471,12 @@ export class Live2dRenderer implements IAvatarRenderer {
       this.internal = internal;
 
       // We drive Cubism parameters ourselves. Disable the library's built-in
-      // eye blink / breath / expression manager so they cannot overwrite the
-      // programmatic values (and so the VTS model's physics reacts to them).
+      // eye blink / breath so they cannot overwrite the programmatic values
+      // (and so the VTS model's physics reacts to them).
       internal.eyeBlink = undefined;
       (internal as unknown as { breath?: unknown }).breath =
         undefined;
       internal.lipSync = false;
-      internal.motionManager.expressionManager = undefined;
       model.focus(0, 0, true);
 
       internal.on(
@@ -382,11 +499,11 @@ export class Live2dRenderer implements IAvatarRenderer {
       this.driverNow = this.lastDriverAt;
       this.blinkNextAt =
         this.lastDriverAt + randomBlinkInterval();
-      this.startExpressionDiscovery();
-
-      if (this.mood !== "normal") {
-        void this.handleMoodChange(this.mood);
-      }
+      this.nextGrassAt =
+        this.lastDriverAt + randomGrassInterval();
+      void this.preloadAccessoryDefinitions();
+      this.startIdleMotion();
+      void this.refreshEmotionExpression();
 
       this.reportProgress(100);
     } catch (error) {
@@ -402,6 +519,96 @@ export class Live2dRenderer implements IAvatarRenderer {
     }
   }
 
+  public setAccessory(
+    name: Live2dAccessoryName,
+    enabled: boolean,
+  ): void {
+    if (this.disposed) {
+      return;
+    }
+    if (enabled) {
+      if (ACCESSORY_GLASSES.includes(name)) {
+        for (const other of ACCESSORY_GLASSES) {
+          if (other !== name) {
+            this.activeAccessories.delete(other);
+          }
+        }
+      }
+      this.activeAccessories.add(name);
+    } else {
+      this.activeAccessories.delete(name);
+    }
+    void this.loadExpressionDefinition(name).then(() => {
+      if (!this.disposed) {
+        this.refreshAccessoryTargets();
+      }
+    });
+    this.refreshAccessoryTargets();
+  }
+
+  public setBodySize(size: Live2dBodySize): void {
+    if (this.disposed) {
+      return;
+    }
+    for (const bodySize of BODY_SIZES) {
+      this.activeAccessories.delete(bodySize);
+    }
+    this.activeAccessories.add(size);
+    this.bodySize = size;
+    void this.loadExpressionDefinition(size).then(() => {
+      if (!this.disposed) {
+        this.refreshAccessoryTargets();
+      }
+    });
+    this.refreshAccessoryTargets();
+  }
+
+  public applyEmotionExpression(
+    name: string | null,
+  ): void {
+    if (this.disposed) {
+      return;
+    }
+    this.emotionOverride = name;
+    void this.refreshEmotionExpression();
+  }
+
+  public resetEmotionExpression(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.emotionOverride = null;
+    void this.refreshEmotionExpression();
+  }
+
+  public playMotionPreset(
+    preset: Live2dMotionPreset,
+  ): void {
+    if (this.disposed || this.model === null) {
+      return;
+    }
+    const config = MOTION_PRESETS[preset];
+    this.startMotionSequence(
+      config.group,
+      config.steps,
+      config.lean,
+    );
+    this.nextGrassAt =
+      performance.now() + randomGrassInterval();
+  }
+
+  public getWardrobeState(): Live2dWardrobeState {
+    const bodySizeSet = new Set<string>(BODY_SIZES);
+    const accessories = Array.from(
+      this.activeAccessories,
+    ).filter((name) => !bodySizeSet.has(name));
+    return {
+      accessories,
+      bodySize: this.bodySize,
+      emotionExpression: this.emotionOverride,
+    };
+  }
+
   public applyState(state: AvatarRenderState): void {
     if (this.disposed) {
       return;
@@ -409,11 +616,15 @@ export class Live2dRenderer implements IAvatarRenderer {
 
     if (state.mood !== undefined && state.mood !== this.mood) {
       this.mood = state.mood;
-      void this.handleMoodChange(this.mood);
+      this.emotionOverride = null;
+      void this.refreshEmotionExpression();
     }
     if (state.action !== undefined && state.action !== this.action) {
       this.action = state.action;
       this.actionStartedAt = performance.now();
+      this.emotionOverride = null;
+      this.handleActionChange();
+      void this.refreshEmotionExpression();
     }
     if (state.speaking !== undefined) {
       this.speaking = state.speaking;
@@ -522,107 +733,230 @@ export class Live2dRenderer implements IAvatarRenderer {
 
     this.expressionDefinitions.clear();
     this.expressionLoading.clear();
+    this.expressionFiles.clear();
+    this.injectedExpressionNames.clear();
     this.expressionTargets.clear();
     this.expressionCurrent.clear();
-    this.expressionDiscoveryPromise = null;
-    this.discoveredExpressionNames = null;
+    this.motionDurations.clear();
+    this.motionSequence = null;
+    this.activeAccessories = new Set<string>(["默认体型"]);
+    this.bodySize = "默认体型";
+    this.accessoryParameterIds.clear();
+    this.accessoryPreloadStarted = false;
+    this.leanActive = false;
+    this.emotionOverride = null;
+    this.expressionRequestId = 0;
     this.interactCallback = undefined;
     this.progressCallback = undefined;
   }
 
   // -------------------------------------------------------------------
-  // Expression discovery and mapping
+  // Model settings injection, expressions and accessories
   // -------------------------------------------------------------------
 
-  private startExpressionDiscovery(): void {
-    const vtubeUrl = this.buildVtubeUrl();
-    if (vtubeUrl === null) {
-      this.discoveredExpressionNames = new Set();
-      return;
-    }
-    this.expressionDiscoveryPromise = (async () => {
-      try {
-        const response = await fetch(vtubeUrl, {
-          credentials: "same-origin",
-        });
-        if (!response.ok) {
-          return new Set<string>();
-        }
-        const data: unknown = await response.json();
-        return parseVtubeExpressionNames(data);
-      } catch {
-        return new Set<string>();
-      }
-    })().then((names) => {
-      this.discoveredExpressionNames = names;
-      return names;
+  private async buildModelSettings(): Promise<Record<string, unknown>> {
+    const response = await fetch(this.encodedModelUrl, {
+      credentials: "same-origin",
     });
-  }
-
-  private buildVtubeUrl(): string | null {
-    const pathOnly = getUrlPath(this.encodedModelUrl);
-    const slashIndex = pathOnly.lastIndexOf("/");
-    const fileName =
-      slashIndex >= 0
-        ? pathOnly.slice(slashIndex + 1)
-        : pathOnly;
-    if (!fileName.toLowerCase().endsWith(".model3.json")) {
-      return null;
-    }
-    const baseName = fileName.slice(
-      0,
-      fileName.length - ".model3.json".length,
-    );
-    const directory =
-      slashIndex >= 0
-        ? pathOnly.slice(0, slashIndex + 1)
-        : "";
-    return `${directory}${baseName}.vtube.json`;
-  }
-
-  private async handleMoodChange(
-    mood: MoodType,
-  ): Promise<void> {
-    if (mood === "normal") {
-      this.setExpressionTargets([]);
-      return;
-    }
-    if (this.model === null) {
-      return;
-    }
-
-    let available = this.discoveredExpressionNames;
-    if (
-      available === null &&
-      this.expressionDiscoveryPromise !== null
-    ) {
-      available = await this.expressionDiscoveryPromise;
-    }
-    if (this.disposed || this.mood !== mood) {
-      return;
-    }
-
-    const candidates = EXPRESSION_CANDIDATES[mood].filter(
-      (name) =>
-        available === null ||
-        available.size === 0 ||
-        available.has(name),
-    );
-    for (const name of candidates) {
-      const parameters = await this.loadExpressionDefinition(
-        name,
+    if (!response.ok) {
+      throw new Error(
+        `Live2D model settings request failed: ${response.status}`,
       );
-      if (this.disposed || this.mood !== mood) {
-        return;
-      }
-      if (parameters !== null) {
-        this.setExpressionTargets(parameters);
-        return;
+    }
+    const raw: unknown = await response.json();
+    if (!isRecord(raw)) {
+      throw new Error(
+        "Live2D model settings must be a JSON object.",
+      );
+    }
+
+    const settings: Record<string, unknown> = {
+      ...raw,
+      url: this.encodedModelUrl,
+    };
+    const fileReferences: Record<string, unknown> = isRecord(
+      raw.FileReferences,
+    )
+      ? { ...raw.FileReferences }
+      : {};
+
+    const expressions: Array<Record<string, unknown>> = [];
+    const expressionFiles = new Map<string, string>();
+    const existingExpressions = fileReferences.Expressions;
+    if (Array.isArray(existingExpressions)) {
+      for (const rawExpression of existingExpressions) {
+        if (!isRecord(rawExpression)) {
+          continue;
+        }
+        const entry: Record<string, unknown> = {
+          ...rawExpression,
+        };
+        const file = rawExpression.File;
+        if (typeof file === "string") {
+          entry.File =
+            file.startsWith("/") ||
+            /^(https?:)?\/\//.test(file)
+              ? encodePathSegments(file)
+              : `${this.modelDirUrl}${encodePathSegments(file)}`;
+        }
+        expressions.push(entry);
+        const name = entry.Name;
+        const resolvedFile = entry.File;
+        if (
+          typeof name === "string" &&
+          typeof resolvedFile === "string"
+        ) {
+          expressionFiles.set(name, resolvedFile);
+        }
       }
     }
-    if (!this.disposed && this.mood === mood) {
-      this.setExpressionTargets([]);
+
+    for (const relativePath of this.live2dExpressions) {
+      const encodedUrl = encodeAssetUrl(relativePath);
+      const name = getExpressionNameFromPath(relativePath);
+      expressionFiles.set(name, encodedUrl);
+      if (
+        !expressions.some(
+          (entry) =>
+            entry.Name === name || entry.File === encodedUrl,
+        )
+      ) {
+        expressions.push({ Name: name, File: encodedUrl });
+      }
     }
+    fileReferences.Expressions = expressions;
+    this.expressionFiles = expressionFiles;
+    this.injectedExpressionNames = new Set(
+      expressions
+        .map((entry) =>
+          typeof entry.Name === "string" ? entry.Name : "",
+        )
+        .filter((name) => name.length > 0),
+    );
+
+    const motionGroups: Record<
+      string,
+      Array<Record<string, unknown>>
+    > = {};
+    const existingMotions = fileReferences.Motions;
+    if (isRecord(existingMotions)) {
+      for (const [group, list] of Object.entries(existingMotions)) {
+        if (!Array.isArray(list)) {
+          continue;
+        }
+        motionGroups[group] = list
+          .filter(isRecord)
+          .map((item) => {
+            const copy: Record<string, unknown> = { ...item };
+            const file = copy.File;
+            if (
+              typeof file === "string" &&
+              !file.startsWith("/") &&
+              !/^(https?:)?\/\//.test(file)
+            ) {
+              copy.File = `${this.modelDirUrl}${encodePathSegments(file)}`;
+            }
+            return copy;
+          });
+      }
+    }
+
+    const motionInfos = await Promise.all(
+      this.live2dMotions.map(async (relativePath) => {
+        const encodedUrl = encodeAssetUrl(relativePath);
+        const fileName = getFileName(relativePath);
+        let duration = DEFAULT_MOTION_DURATION_SEC;
+        try {
+          const motionResponse = await fetch(encodedUrl, {
+            credentials: "same-origin",
+          });
+          if (motionResponse.ok) {
+            const motionData: unknown =
+              await motionResponse.json();
+            duration = parseMotionDuration(motionData);
+          }
+        } catch {
+          // Keep the default duration for an unreadable motion file.
+        }
+        return { encodedUrl, fileName, duration };
+      }),
+    );
+
+    const durations = new Map<string, number[]>();
+    for (const info of motionInfos) {
+      const target = findMotionTarget(info.fileName);
+      const groupName = target?.group ?? "Extra";
+      const groupIndex = target?.index ?? null;
+      let group = motionGroups[groupName];
+      if (!Array.isArray(group)) {
+        group = [];
+        motionGroups[groupName] = group;
+      }
+      if (groupIndex !== null) {
+        const existing = group[groupIndex];
+        group[groupIndex] = {
+          ...(isRecord(existing) ? existing : {}),
+          File: info.encodedUrl,
+        };
+      } else if (
+        !group.some((entry) => entry.File === info.encodedUrl)
+      ) {
+        group.push({ File: info.encodedUrl });
+      }
+      const durationList = durations.get(groupName) ?? [];
+      durationList[groupIndex ?? group.length - 1] = info.duration;
+      durations.set(groupName, durationList);
+    }
+    fileReferences.Motions = motionGroups;
+    this.motionDurations = durations;
+    settings.FileReferences = fileReferences;
+    return settings;
+  }
+
+  private async preloadAccessoryDefinitions(): Promise<void> {
+    if (this.accessoryPreloadStarted) {
+      return;
+    }
+    this.accessoryPreloadStarted = true;
+    await Promise.all(
+      ACCESSORY_EXPRESSIONS.map(async (name) => {
+        const parameters = await this.loadExpressionDefinition(name);
+        if (parameters === null) {
+          return;
+        }
+        for (const parameter of parameters) {
+          this.accessoryParameterIds.add(parameter.id);
+        }
+      }),
+    );
+    if (!this.disposed) {
+      this.refreshAccessoryTargets();
+    }
+  }
+
+  private refreshAccessoryTargets(): void {
+    const targets = new Map<string, number>();
+    for (const id of this.accessoryParameterIds) {
+      targets.set(id, 0);
+    }
+    for (const name of this.activeAccessories) {
+      const parameters = this.expressionDefinitions.get(name);
+      if (parameters === undefined) {
+        continue;
+      }
+      for (const parameter of parameters) {
+        targets.set(parameter.id, parameter.value);
+      }
+    }
+    if (this.leanActive) {
+      const parameters = this.expressionDefinitions.get("前倾");
+      if (parameters !== undefined) {
+        for (const parameter of parameters) {
+          targets.set(parameter.id, parameter.value);
+        }
+      }
+    }
+    this.expressionTargets = targets;
   }
 
   private loadExpressionDefinition(
@@ -642,10 +976,15 @@ export class Live2dRenderer implements IAvatarRenderer {
         const encodedFileName = encodeURIComponent(
           `${name}.exp3.json`,
         );
-        const urls = [
+        const urls: string[] = [];
+        const directUrl = this.expressionFiles.get(name);
+        if (directUrl !== undefined) {
+          urls.push(directUrl);
+        }
+        urls.push(
           `${this.modelDirUrl}${encodeURIComponent("Exp3")}/${encodedFileName}`,
           `${this.modelDirUrl}${encodedFileName}`,
-        ];
+        );
         for (const url of urls) {
           const response = await fetch(url, {
             credentials: "same-origin",
@@ -671,14 +1010,166 @@ export class Live2dRenderer implements IAvatarRenderer {
     return promise;
   }
 
-  private setExpressionTargets(
-    parameters: readonly ExpressionParameter[],
-  ): void {
-    const targets = new Map<string, number>();
-    for (const parameter of parameters) {
-      targets.set(parameter.id, parameter.value);
+  private pickExpressionName(
+    name: string | null,
+  ): string | null {
+    if (name === null) {
+      return null;
     }
-    this.expressionTargets = targets;
+    return this.injectedExpressionNames.has(name) ? name : null;
+  }
+
+  private pickMoodExpression(mood: MoodType): string | null {
+    for (const name of MOOD_EXPRESSION_CANDIDATES[mood]) {
+      if (this.injectedExpressionNames.has(name)) {
+        return name;
+      }
+    }
+    return null;
+  }
+
+  private async refreshEmotionExpression(): Promise<void> {
+    if (this.disposed) {
+      return;
+    }
+    const requestId = ++this.expressionRequestId;
+    let expressionName = this.pickExpressionName(
+      this.emotionOverride,
+    );
+    if (expressionName === null) {
+      expressionName =
+        this.action === "note"
+          ? this.pickExpressionName("加载")
+          : this.pickMoodExpression(this.mood);
+    }
+    if (requestId !== this.expressionRequestId) {
+      return;
+    }
+
+    const manager =
+      this.internal?.motionManager.expressionManager;
+    if (expressionName === null) {
+      manager?.resetExpression();
+      return;
+    }
+    try {
+      await this.model?.expression(expressionName);
+    } catch {
+      // Expression failures are non-fatal; keep the current expression.
+    }
+  }
+
+  private handleActionChange(): void {
+    if (this.model === null) {
+      return;
+    }
+    if (this.action === "wave") {
+      this.startMotionSequence("Wave", 2, false);
+    } else if (this.action === "remind") {
+      this.startMotionSequence("Finger", 2, true);
+    } else {
+      this.cancelMotionSequence();
+      this.startIdleMotion();
+    }
+  }
+
+  private startMotionSequence(
+    group: string,
+    steps: number,
+    lean: boolean,
+  ): void {
+    if (this.model === null || this.paused) {
+      return;
+    }
+    this.cancelMotionSequence();
+    this.motionSequence = {
+      group,
+      stepIndex: 0,
+      steps,
+      startedAt: performance.now(),
+      lean,
+    };
+    if (lean) {
+      this.leanActive = true;
+      this.refreshAccessoryTargets();
+    }
+    this.startGroupMotion(group, 0);
+  }
+
+  private startGroupMotion(
+    group: string,
+    index: number,
+  ): void {
+    if (this.model === null) {
+      return;
+    }
+    void this.model
+      .motion(group, index, MotionPriority.FORCE)
+      .catch(() => undefined);
+  }
+
+  private startIdleMotion(): void {
+    if (this.model === null || this.paused) {
+      return;
+    }
+    void this.model
+      .motion("Idle", 0, MotionPriority.FORCE)
+      .catch(() => undefined);
+  }
+
+  private cancelMotionSequence(): void {
+    const sequence = this.motionSequence;
+    this.motionSequence = null;
+    if (sequence !== null && sequence.lean) {
+      this.leanActive = false;
+      this.refreshAccessoryTargets();
+    }
+  }
+
+  private advanceMotionSequence(now: number): void {
+    const sequence = this.motionSequence;
+    if (sequence === null) {
+      return;
+    }
+    const durationList = this.motionDurations.get(
+      sequence.group,
+    );
+    const duration =
+      durationList?.[sequence.stepIndex] ??
+      DEFAULT_MOTION_DURATION_SEC;
+    if (now - sequence.startedAt < duration * 1_000) {
+      return;
+    }
+    if (sequence.stepIndex + 1 < sequence.steps) {
+      sequence.stepIndex += 1;
+      sequence.startedAt = now;
+      this.startGroupMotion(
+        sequence.group,
+        sequence.stepIndex,
+      );
+      return;
+    }
+    if (sequence.lean) {
+      this.leanActive = false;
+      this.refreshAccessoryTargets();
+    }
+    this.motionSequence = null;
+    this.startIdleMotion();
+  }
+
+  private maybePlayGrassEasterEgg(now: number): void {
+    if (
+      this.motionSequence !== null ||
+      this.action !== "none" ||
+      this.mood !== "normal"
+    ) {
+      return;
+    }
+    if (now < this.nextGrassAt) {
+      return;
+    }
+    this.nextGrassAt = now + randomGrassInterval();
+    this.startMotionSequence("Grass", 2, false);
   }
 
   // -------------------------------------------------------------------
@@ -761,6 +1252,8 @@ export class Live2dRenderer implements IAvatarRenderer {
       this.expressionCurrent.set(key, next);
     }
 
+    this.advanceMotionSequence(now);
+    this.maybePlayGrassEasterEgg(now);
     this.positionModel();
   }
 
