@@ -1,0 +1,45 @@
+# Secrets & local env
+.env
+.env.local
+data/db/.master.key
+
+# Runtime data & caches
+data/db/*.db
+data/db/*.db-wal
+data/db/*.db-shm
+data/models_cache/*
+!data/models_cache/.gitkeep
+data/assets/audio_cache/*
+!data/assets/audio_cache/.gitkeep
+
+# Third-party models, TTS weights & SDKs (DO NOT REDISTRIBUTE!)
+data/assets/vrm/*
+!data/assets/vrm/.gitkeep
+data/assets/live2d/*
+!data/assets/live2d/.gitkeep
+!data/assets/live2d/room_concept.png
+data/sdk/*
+!data/sdk/.gitkeep
+!data/sdk/win64/.gitkeep
+!data/sdk/linux64/.gitkeep
+data/tts/*
+!data/tts/.gitkeep
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+*.log
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

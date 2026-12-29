@@ -1,0 +1,13 @@
+# Optional Linux-only overlay: mounts the real host pseudo-filesystems so the
+# Harness plugin can read host CPU/memory/disk metrics.
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.host-probe.yml up -d
+#
+# Do not use this overlay on Windows Docker Desktop; the default compose file
+# is portable and the backend falls back to its own container view.
+services:
+  maid-core:
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro

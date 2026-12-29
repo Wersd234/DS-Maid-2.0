@@ -1,0 +1,65 @@
+name: deepseek-maid
+
+services:
+  maid-web:
+    build:
+      context: ./frontend
+    container_name: deepseek-maid-web
+    ports:
+      - "${MAID_PORT:-8080}:80"
+    depends_on:
+      maid-core:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - maid-net
+
+  maid-core:
+    build:
+      context: ./backend
+      args:
+        INSTALL_MEDIA_ML: ${INSTALL_MEDIA_ML:-false}
+    container_name: deepseek-maid-core
+    env_file:
+      - .env
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - DATA_DIR=/app/data
+      - CHARACTER_CARDS_DIR=/app/character_cards
+      - ASSETS_DIR=/app/assets
+      - MODELS_CACHE_DIR=/app/models_cache
+      - HOST_PROC=/host/proc
+      - HOST_SYS=/host/sys
+      - HOST_ROOTFS=/host/rootfs
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./data/db:/app/data/db
+      - ./data/character_cards:/app/character_cards
+      - ./data/assets:/app/assets
+      - ./data/models_cache:/app/models_cache
+      # Linux 宿主机只读硬件探针不放在默认编排里，避免 Windows Docker Desktop
+      # 挂载 /proc、/sys 时出现路径异常。需要使用宿主机探针时叠加：
+      #   docker compose -f docker-compose.yml -f docker-compose.host-probe.yml up -d
+      # 未挂载时 config.py 会自动回退到容器自身的 /proc、/sys。
+    restart: unless-stopped
+    networks:
+      - maid-net
+
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:latest
+    container_name: deepseek-maid-docker-proxy
+    profiles: ["harness-docker"]
+    environment:
+      - CONTAINERS=1
+      - INFO=1
+      - POST=0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    restart: unless-stopped
+    networks:
+      - maid-net
+
+networks:
+  maid-net:
+    driver: bridge
