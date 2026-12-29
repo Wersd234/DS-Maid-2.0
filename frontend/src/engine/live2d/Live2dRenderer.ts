@@ -2,7 +2,7 @@ import * as PIXI from "pixi.js";
 import {
   Live2DModel,
   type Cubism4InternalModel,
-} from "pixi-live2d-display-lipsyncpatch/cubism4";
+} from "pixi-live2d-display/cubism4";
 
 import type {
   AvatarMountOptions,
@@ -18,7 +18,14 @@ import type {
 // The Cubism 4 runtime resolves its ticker through this class. The application
 // below uses the same shared ticker, so `app.ticker.stop()` also stops the
 // Live2D model's automatic updates during eco sleep.
-Live2DModel.registerTicker(PIXI.Ticker);
+// pixi-live2d-display ships its declarations against Pixi 6 while this app
+// runs Pixi 7. The runtime ticker contract is compatible; bridge only the
+// private-member declaration mismatch instead of changing runtime behavior.
+Live2DModel.registerTicker(
+  PIXI.Ticker as unknown as Parameters<
+    typeof Live2DModel.registerTicker
+  >[0],
+);
 
 const BLINK_INTERVAL_MIN_MS = 2_500;
 const BLINK_INTERVAL_MAX_MS = 6_000;
@@ -50,20 +57,6 @@ interface ExpressionParameter {
   id: string;
   value: number;
 }
-
-interface InternalModelEvents {
-  on(
-    event: "afterMotionUpdate" | "beforeModelUpdate",
-    listener: () => void,
-  ): void;
-  off(
-    event: "afterMotionUpdate" | "beforeModelUpdate",
-    listener: () => void,
-  ): void;
-}
-
-type Live2DInternalModel = Cubism4InternalModel &
-  InternalModelEvents;
 
 interface ActionOffsets {
   headX: number;
@@ -209,7 +202,7 @@ export class Live2dRenderer implements IAvatarRenderer {
 
   private app: PIXI.Application | null = null;
   private model: Live2DModel | null = null;
-  private internal: Live2DInternalModel | null = null;
+  private internal: Cubism4InternalModel | null = null;
   private container: HTMLElement | null = null;
   private canvas: HTMLCanvasElement | null = null;
 
@@ -352,14 +345,9 @@ export class Live2dRenderer implements IAvatarRenderer {
         return;
       }
 
-      // Cubism renders with premultiplied alpha. The bundled PNG textures are
-      // straight-alpha images, so Pixi must premultiply on upload (UNPACK).
-      // If a loader ever leaves the texture in NPM mode, force it back to a
-      // premultiplied path instead of letting inverted-mask blends go black.
-      this.normalizeTextureAlphaModes(model);
       this.model = model;
       const internal =
-        model.internalModel as Live2DInternalModel;
+        model.internalModel as Cubism4InternalModel;
       this.internal = internal;
 
       // We drive Cubism parameters ourselves. Disable the library's built-in
@@ -1075,19 +1063,6 @@ export class Live2dRenderer implements IAvatarRenderer {
     this.progressCallback?.(
       clamp(Math.round(progress), 0, 100),
     );
-  }
-
-  private normalizeTextureAlphaModes(model: Live2DModel): void {
-    for (const texture of model.textures) {
-      const baseTexture = texture.baseTexture;
-      if (
-        baseTexture.alphaMode !== PIXI.ALPHA_MODES.PMA &&
-        baseTexture.alphaMode !== PIXI.ALPHA_MODES.UNPACK
-      ) {
-        baseTexture.alphaMode = PIXI.ALPHA_MODES.UNPACK;
-        baseTexture.dirtyStyleId += 1;
-      }
-    }
   }
 }
 
