@@ -21,6 +21,35 @@ export type MoodType =
   | "sleepy";
 export type ActionType = "none" | "bow" | "wave" | "note" | "remind" | "sit";
 export type IdleTarget = "window" | "table" | "cabinet" | "bed" | null;
+export type AvatarBodyType =
+  | "默认体型"
+  | "体型1"
+  | "体型2";
+export type AvatarExpressionName =
+  | "屑屑眼"
+  | "黑脸"
+  | "加载"
+  | "爱心眼"
+  | "> <"
+  | "脸红"
+  | "流泪"
+  | "流冷汗"
+  | "圈圈眼"
+  | "兔牙";
+export type AvatarMotionName =
+  | "举手"
+  | "竖手指"
+  | "狗尾草"
+  | "脱袖"
+  | "待机";
+
+export interface AvatarAppearancePayload {
+  accessories: Record<string, boolean>;
+  body_type: AvatarBodyType | null;
+  expression: AvatarExpressionName | null;
+  motion: AvatarMotionName | null;
+  reset_expression: boolean;
+}
 
 export type EcoMode = "active" | "eco_sleep";
 export type EcoReason =
@@ -665,6 +694,7 @@ export interface ServerEventPayloadMap {
   "chat.delta": ChatDeltaPayload;
   "chat.done": ChatDonePayload;
   "avatar.state": AvatarStatePayload;
+  "avatar.appearance": AvatarAppearancePayload;
   "audio.play": AudioPlayPayload;
   "tool.status": ToolStatusPayload;
   "tool.confirm_request": ToolConfirmRequestPayload;
@@ -697,6 +727,7 @@ export const SERVER_EVENT_TYPES: readonly ServerEventType[] = [
   "chat.delta",
   "chat.done",
   "avatar.state",
+  "avatar.appearance",
   "audio.play",
   "tool.status",
   "tool.confirm_request",

@@ -5,6 +5,7 @@ import type { IAvatarRenderer } from "../engine/IAvatarRenderer";
 import { apiClient, getErrorMessage } from "../services/apiClient";
 import { wsClient, type WsConnectionState } from "../services/wsClient";
 import type {
+  AvatarAppearancePayload,
   EcoMode,
   EcoReason,
   HealthResponse,
@@ -43,6 +44,8 @@ export interface AppState {
   ecoController: EcoController | null;
   /** Active Live2D renderer; null in minimal mode or while loading. */
   avatarRenderer: IAvatarRenderer | null;
+  /** Latest AI-driven appearance snapshot from `avatar.appearance`. */
+  avatarAppearance: AvatarAppearancePayload | null;
   /** ISO timestamp from GET /api/health or POST /api/proactive/dnd. */
   dndUntil: string | null;
   /** Latest Ezviz presence update (used by the EcoController in T07). */
@@ -60,6 +63,9 @@ export interface AppActions {
   attachEcoController: (controller: EcoController) => void;
   detachEcoController: (controller: EcoController) => void;
   setAvatarRenderer: (renderer: IAvatarRenderer | null) => void;
+  applyAvatarAppearance: (
+    payload: AvatarAppearancePayload,
+  ) => void;
   /** Mirror a controller transition into the UI without sending a frame. */
   applyEcoState: (
     ecoMode: EcoMode,
@@ -93,6 +99,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   ecoStaticFrame: null,
   ecoController: null,
   avatarRenderer: null,
+  avatarAppearance: null,
   dndUntil: null,
   presence: null,
   toast: null,
@@ -181,6 +188,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
       return;
     }
     set({ avatarRenderer: renderer });
+  },
+
+  applyAvatarAppearance: (payload) => {
+    set({ avatarAppearance: payload });
   },
 
   applyEcoState: (ecoMode, reason, staticFrame) => {
@@ -287,6 +298,9 @@ export function bindAppWsEvents(): () => void {
     }),
     wsClient.on("presence.update", (payload) => {
       useAppStore.getState().applyPresence(payload);
+    }),
+    wsClient.on("avatar.appearance", (payload) => {
+      useAppStore.getState().applyAvatarAppearance(payload);
     }),
     wsClient.on("persona.reloaded", (payload) => {
       useAppStore

@@ -48,7 +48,8 @@ export type Live2dMotionPreset =
   | "wave"
   | "finger"
   | "grass"
-  | "detach";
+  | "detach"
+  | "idle";
 
 export interface Live2dWardrobeState {
   accessories: string[];
@@ -128,6 +129,9 @@ export interface IAvatarRenderer extends AvatarRendererCallbacks {
 
   /** Play one of the native motion presets. */
   playMotionPreset?(preset: Live2dMotionPreset): void;
+
+  /** Apply/remove the persistent LeanInput overlay (front-forward). */
+  setLean?(active: boolean): void;
 
   /** Current wardrobe state for keeping the popover UI in sync. */
   getWardrobeState?(): Live2dWardrobeState;

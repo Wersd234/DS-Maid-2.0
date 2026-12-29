@@ -5,6 +5,8 @@ import { DynamicBackgroundLayer } from "../engine/live2d/DynamicBackgroundLayer"
 import {
   DEFAULT_AVATAR_BINDING,
   type IAvatarRenderer,
+  type Live2dAccessoryName,
+  type Live2dMotionPreset,
 } from "../engine/IAvatarRenderer";
 import { apiClient } from "../services/apiClient";
 import { wsClient } from "../services/wsClient";
@@ -12,6 +14,7 @@ import { useAppStore } from "../store/useAppStore";
 import { useChatStore } from "../store/useChatStore";
 import { useSettingsStore } from "../store/useSettingsStore";
 import type {
+  AvatarAppearancePayload,
   AssetItem,
   AssetsListResponse,
   EcoReason,
@@ -45,6 +48,72 @@ const AVATAR_INTERACT_LINES = [
   "唔……又摸头。既然主人这么想靠近，那就勉为其难陪你一会儿吧。",
   "什么嘛，突然戳过来……不过、被你选中，倒也不算讨厌。",
 ];
+
+const ACCESSORY_NAME_SET: ReadonlySet<string> = new Set<string>([
+  "黑框眼镜",
+  "单片眼镜",
+  "尾巴开关",
+  "裙子切换",
+  "胸口衣服",
+  "脱鞋",
+  "钢盆",
+]);
+
+const MOTION_PRESET_BY_NAME: Record<
+  string,
+  Live2dMotionPreset
+> = {
+  举手: "wave",
+  竖手指: "finger",
+  狗尾草: "grass",
+  脱袖: "detach",
+  待机: "idle",
+};
+
+function isLive2dAccessoryName(
+  value: string,
+): value is Live2dAccessoryName {
+  return ACCESSORY_NAME_SET.has(value);
+}
+
+function applyAvatarAppearanceToRenderer(
+  renderer: IAvatarRenderer,
+  appearance: AvatarAppearancePayload,
+): void {
+  for (const [name, enabled] of Object.entries(
+    appearance.accessories,
+  )) {
+    if (name === "尾巴") {
+      renderer.setAccessory?.("尾巴开关", enabled);
+    } else if (name === "前倾") {
+      renderer.setLean?.(enabled);
+    } else if (isLive2dAccessoryName(name)) {
+      renderer.setAccessory?.(name, enabled);
+    }
+  }
+
+  if (appearance.body_type !== null) {
+    renderer.setBodySize?.(appearance.body_type);
+  }
+
+  if (appearance.reset_expression) {
+    renderer.resetEmotionExpression?.();
+  } else if (appearance.expression !== null) {
+    renderer.applyEmotionExpression?.(
+      appearance.expression === "> <"
+        ? "＞＜"
+        : appearance.expression,
+    );
+  }
+
+  if (appearance.motion !== null) {
+    const preset =
+      MOTION_PRESET_BY_NAME[appearance.motion];
+    if (preset !== undefined) {
+      renderer.playMotionPreset?.(preset);
+    }
+  }
+}
 
 /**
  * Resolve a settings asset value into the public /assets-static URL.
@@ -241,6 +310,12 @@ export default function StageCanvas() {
   const ecoReason = useAppStore((state) => state.ecoReason);
   const ecoStaticFrame = useAppStore((state) => state.ecoStaticFrame);
   const exitEco = useAppStore((state) => state.exitEco);
+  const avatarRenderer = useAppStore(
+    (state) => state.avatarRenderer,
+  );
+  const avatarAppearance = useAppStore(
+    (state) => state.avatarAppearance,
+  );
   const idleTarget = useChatStore((state) => state.idleTarget);
 
   const conceptUrl =
@@ -542,6 +617,19 @@ export default function StageCanvas() {
   useEffect(() => {
     rendererRef.current?.setTargetFps(targetFps);
   }, [targetFps]);
+
+  useEffect(() => {
+    if (
+      avatarRenderer === null ||
+      avatarAppearance === null
+    ) {
+      return;
+    }
+    applyAvatarAppearanceToRenderer(
+      avatarRenderer,
+      avatarAppearance,
+    );
+  }, [avatarAppearance, avatarRenderer]);
 
   useEffect(() => {
     const container = containerRef.current;

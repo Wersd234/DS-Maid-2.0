@@ -114,6 +114,7 @@ const MOTION_PRESETS: Readonly<
   finger: { group: "Finger", steps: 2, lean: false },
   grass: { group: "Grass", steps: 2, lean: false },
   detach: { group: "Detach", steps: 1, lean: false },
+  idle: { group: "Idle", steps: 1, lean: false },
 };
 
 interface ExpressionParameter {
@@ -127,6 +128,18 @@ interface MotionSequence {
   steps: number;
   startedAt: number;
   lean: boolean;
+}
+
+interface CubismRawParameters {
+  defaultValues?: ArrayLike<number>;
+  minimumValues?: ArrayLike<number>;
+  maximumValues?: ArrayLike<number>;
+}
+
+interface CubismCoreModelWithRawParameters {
+  _model?: {
+    parameters?: CubismRawParameters;
+  };
 }
 
 interface ActionOffsets {
@@ -363,6 +376,12 @@ export class Live2dRenderer implements IAvatarRenderer {
   private activeAccessories = new Set<string>(["默认体型"]);
   private bodySize: Live2dBodySize = "默认体型";
   private accessoryParameterIds = new Set<string>();
+  private accessoryParameterDefaults = new Map<string, number>();
+  private accessoryParameterRanges = new Map<
+    string,
+    { min: number; max: number }
+  >();
+  private tailVisible = true;
   private accessoryPreloadStarted = false;
   private leanActive = false;
   private emotionOverride: string | null = null;
@@ -526,6 +545,16 @@ export class Live2dRenderer implements IAvatarRenderer {
     if (this.disposed) {
       return;
     }
+    if (name === "尾巴开关") {
+      this.tailVisible = enabled;
+      void this.loadExpressionDefinition(name).then(() => {
+        if (!this.disposed) {
+          this.refreshAccessoryTargets();
+        }
+      });
+      this.refreshAccessoryTargets();
+      return;
+    }
     if (enabled) {
       if (ACCESSORY_GLASSES.includes(name)) {
         for (const other of ACCESSORY_GLASSES) {
@@ -539,6 +568,19 @@ export class Live2dRenderer implements IAvatarRenderer {
       this.activeAccessories.delete(name);
     }
     void this.loadExpressionDefinition(name).then(() => {
+      if (!this.disposed) {
+        this.refreshAccessoryTargets();
+      }
+    });
+    this.refreshAccessoryTargets();
+  }
+
+  public setLean(active: boolean): void {
+    if (this.disposed) {
+      return;
+    }
+    this.leanActive = active;
+    void this.loadExpressionDefinition("前倾").then(() => {
       if (!this.disposed) {
         this.refreshAccessoryTargets();
       }
@@ -602,6 +644,12 @@ export class Live2dRenderer implements IAvatarRenderer {
     const accessories = Array.from(
       this.activeAccessories,
     ).filter((name) => !bodySizeSet.has(name));
+    if (
+      this.tailVisible &&
+      !accessories.includes("尾巴开关")
+    ) {
+      accessories.push("尾巴开关");
+    }
     return {
       accessories,
       bodySize: this.bodySize,
@@ -742,6 +790,9 @@ export class Live2dRenderer implements IAvatarRenderer {
     this.activeAccessories = new Set<string>(["默认体型"]);
     this.bodySize = "默认体型";
     this.accessoryParameterIds.clear();
+    this.accessoryParameterDefaults.clear();
+    this.accessoryParameterRanges.clear();
+    this.tailVisible = true;
     this.accessoryPreloadStarted = false;
     this.leanActive = false;
     this.emotionOverride = null;
@@ -930,31 +981,91 @@ export class Live2dRenderer implements IAvatarRenderer {
       }),
     );
     if (!this.disposed) {
+      this.populateAccessoryParameterDefaults();
+      for (const [id, defaultValue] of this
+        .accessoryParameterDefaults) {
+        this.expressionCurrent.set(id, defaultValue);
+      }
       this.refreshAccessoryTargets();
+    }
+  }
+
+  private populateAccessoryParameterDefaults(): void {
+    const coreModel = this.internal?.coreModel;
+    if (coreModel === undefined) {
+      return;
+    }
+    const rawParameters = (
+      coreModel as unknown as CubismCoreModelWithRawParameters
+    )._model?.parameters;
+    if (rawParameters === undefined) {
+      return;
+    }
+    for (const id of this.accessoryParameterIds) {
+      const index = coreModel.getParameterIndex(id);
+      if (index < 0) {
+        continue;
+      }
+      const defaultValue =
+        rawParameters.defaultValues?.[index];
+      if (typeof defaultValue === "number") {
+        this.accessoryParameterDefaults.set(id, defaultValue);
+      }
+      const minimum = rawParameters.minimumValues?.[index];
+      const maximum = rawParameters.maximumValues?.[index];
+      if (
+        typeof minimum === "number" &&
+        typeof maximum === "number"
+      ) {
+        this.accessoryParameterRanges.set(id, {
+          min: minimum,
+          max: maximum,
+        });
+      }
+    }
+  }
+
+  private applyAccessoryExpression(
+    name: string,
+    targets: Map<string, number>,
+  ): void {
+    const parameters = this.expressionDefinitions.get(name);
+    if (parameters === undefined) {
+      return;
+    }
+    for (const parameter of parameters) {
+      const defaultValue =
+        this.accessoryParameterDefaults.get(parameter.id) ?? 0;
+      const range = this.accessoryParameterRanges.get(
+        parameter.id,
+      );
+      const rawValue = defaultValue + parameter.value;
+      targets.set(
+        parameter.id,
+        range === undefined
+          ? rawValue
+          : clamp(rawValue, range.min, range.max),
+      );
     }
   }
 
   private refreshAccessoryTargets(): void {
     const targets = new Map<string, number>();
-    for (const id of this.accessoryParameterIds) {
-      targets.set(id, 0);
+    for (const [id, defaultValue] of this
+      .accessoryParameterDefaults) {
+      targets.set(id, defaultValue);
     }
     for (const name of this.activeAccessories) {
-      const parameters = this.expressionDefinitions.get(name);
-      if (parameters === undefined) {
+      if (name === "尾巴开关") {
         continue;
       }
-      for (const parameter of parameters) {
-        targets.set(parameter.id, parameter.value);
-      }
+      this.applyAccessoryExpression(name, targets);
+    }
+    if (!this.tailVisible) {
+      this.applyAccessoryExpression("尾巴开关", targets);
     }
     if (this.leanActive) {
-      const parameters = this.expressionDefinitions.get("前倾");
-      if (parameters !== undefined) {
-        for (const parameter of parameters) {
-          targets.set(parameter.id, parameter.value);
-        }
-      }
+      this.applyAccessoryExpression("前倾", targets);
     }
     this.expressionTargets = targets;
   }

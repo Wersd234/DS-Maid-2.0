@@ -13,12 +13,20 @@ const ACCESSORY_GLASSES: readonly Live2dAccessoryName[] = [
   "单片眼镜",
 ];
 
-const ACCESSORY_SWITCHES: readonly Live2dAccessoryName[] = [
-  "尾巴开关",
-  "裙子切换",
-  "胸口衣服",
-  "脱鞋",
-  "钢盆",
+const ACCESSORY_SWITCHES: ReadonlyArray<{
+  name: Live2dAccessoryName;
+  label: string;
+  title: string;
+}> = [
+  {
+    name: "尾巴开关",
+    label: "尾巴",
+    title: "开启 = 显示尾巴，关闭 = 隐藏尾巴",
+  },
+  { name: "裙子切换", label: "裙子切换", title: "切换裙子长度" },
+  { name: "胸口衣服", label: "胸口衣服", title: "切换胸口衣服" },
+  { name: "脱鞋", label: "脱鞋", title: "切换鞋子" },
+  { name: "钢盆", label: "钢盆", title: "切换钢盆配件" },
 ];
 
 const BODY_SIZES: readonly Live2dBodySize[] = [
@@ -32,6 +40,7 @@ const EMOTION_EXPRESSIONS: readonly string[] = [
   "黑脸",
   "加载",
   "爱心眼",
+  "＞＜",
   "脸红",
   "流泪",
   "流冷汗",
@@ -54,6 +63,9 @@ const MOTION_PRESETS: ReadonlyArray<{
 export function Live2dWardrobePopover() {
   const renderMode = useAppStore((state) => state.renderMode);
   const renderer = useAppStore((state) => state.avatarRenderer);
+  const avatarAppearance = useAppStore(
+    (state) => state.avatarAppearance,
+  );
 
   const [open, setOpen] = useState(false);
   const [anchor, setAnchor] = useState<{
@@ -87,6 +99,84 @@ export function Live2dWardrobePopover() {
     setBodySize(state.bodySize);
     setEmotionExpression(state.emotionExpression);
   }, [renderer]);
+
+  useEffect(() => {
+    if (avatarAppearance === null) {
+      return;
+    }
+    const switchNames = new Set<string>(
+      ACCESSORY_SWITCHES.map((item) => item.name),
+    );
+    setAccessories((current) => {
+      let next = [...current];
+      for (const [rawName, enabled] of Object.entries(
+        avatarAppearance.accessories,
+      )) {
+        if (rawName === "前倾") {
+          continue;
+        }
+        const name =
+          rawName === "尾巴" ? "尾巴开关" : rawName;
+        if (
+          ACCESSORY_GLASSES.includes(
+            name as Live2dAccessoryName,
+          )
+        ) {
+          if (enabled) {
+            next = next.filter(
+              (item) =>
+                item === name ||
+                !ACCESSORY_GLASSES.includes(
+                  item as Live2dAccessoryName,
+                ),
+            );
+            if (!next.includes(name)) {
+              next.push(name);
+            }
+          } else {
+            next = next.filter((item) => item !== name);
+          }
+        } else if (switchNames.has(name)) {
+          if (enabled) {
+            if (!next.includes(name)) {
+              next.push(name);
+            }
+          } else {
+            next = next.filter((item) => item !== name);
+          }
+        }
+      }
+      return next;
+    });
+
+    if (avatarAppearance.body_type !== null) {
+      setBodySize(avatarAppearance.body_type);
+    }
+
+    for (const [rawName, enabled] of Object.entries(
+      avatarAppearance.accessories,
+    )) {
+      if (rawName === "前倾") {
+        if (enabled) {
+          setEmotionExpression("前倾");
+        } else {
+          setEmotionExpression((current) =>
+            current === "前倾" ? null : current,
+          );
+        }
+      }
+    }
+
+    if (avatarAppearance.reset_expression) {
+      setEmotionExpression(null);
+    } else if (avatarAppearance.expression !== null) {
+      setEmotionExpression(
+        avatarAppearance.expression === "> <"
+          ? "＞＜"
+          : avatarAppearance.expression,
+      );
+    }
+  }, [avatarAppearance]);
 
   useEffect(() => {
     if (!open) {
@@ -245,19 +335,20 @@ export function Live2dWardrobePopover() {
                     {name}
                   </button>
                 ))}
-                {ACCESSORY_SWITCHES.map((name) => (
+                {ACCESSORY_SWITCHES.map((item) => (
                   <button
-                    key={name}
+                    key={item.name}
                     type="button"
                     className={`wardrobe-chip ${
-                      accessories.includes(name)
+                      accessories.includes(item.name)
                         ? "wardrobe-chip-active"
                         : ""
                     }`}
-                    onClick={() => toggleAccessory(name)}
-                    aria-pressed={accessories.includes(name)}
+                    onClick={() => toggleAccessory(item.name)}
+                    aria-pressed={accessories.includes(item.name)}
+                    title={item.title}
                   >
-                    {name}
+                    {item.label}
                   </button>
                 ))}
                 {BODY_SIZES.map((size) => (
