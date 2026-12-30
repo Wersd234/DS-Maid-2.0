@@ -43,7 +43,6 @@ EXPRESSIONS: Final[tuple[str, ...]] = (
 MOTIONS: Final[tuple[str, ...]] = (
     "举手",
     "竖手指",
-    "狗尾草",
     "脱袖",
     "待机",
 )

@@ -159,11 +159,12 @@ class ToolDefinition(BaseModel):
 **全部为 `L1` 只读探针，严禁任何命令执行**：
 - **`system_get_overview()`**：
   - 使用 `psutil` 读取 CPU 占用率、CPU 核心温度（优先读 `/host/sys/class/thermal/` 或 `psutil.sensors_temperatures()`）、内存（总量/已用/百分比）、根分区磁盘（若 `/host/rootfs` 存在则查之，否则查 `/`）、Uptime。
+  - **可选电源功耗探针（`corsair-psu`）**：自动扫描 `/host/sys/class/hwmon/hwmon*/name`，若存在 `corsairpsu` 则读取 `power1_input`（微瓦 ÷ 1,000,000 -> 实时整机功耗 `psu_power_watts`），无该硬件时返回 `null`。
 - **`system_get_gpu_status()`**：
-  - 若 `pynvml` 可用且 NVIDIA 设备已挂载，返回每张卡的 `name`、`temp_c`、`vram_used_mb`、`vram_total_mb`、`utilization_pct`；无 GPU 时优雅返回 `{"available": false, "reason": "No NVIDIA GPU exposed to container"}`。
+  - 若 `pynvml` 可用且 NVIDIA 设备已挂载，返回**所有 GPU 列表**（适配 `serverhost` 三卡 `GPU 0/1/2`：`index`、`name`、`temp_c`、`vram_used_mb`、`vram_total_mb`、`utilization_pct`、`power_w`）；无 GPU 时优雅返回 `{"available": false, "gpus": [], "reason": "No NVIDIA GPU exposed to container"}`。
 - **`system_check_services(service_names?: list[str])`**：
   - 若配置了 `DOCKER_PROXY_URL`（只读代理），请求 `GET {DOCKER_PROXY_URL}/containers/json?all=1`，仅返回容器名、状态（`running`/`exited`）和健康度，绝不暴露环境变量。
-- **后台定时巡检**：`APScheduler` 每 60 秒采样一次概览指标推送给前端左上角状态徽章；若 GPU 温度或内存越过设置阈值且冷却时间已过，触发 `ProactiveEngine` 告警。
+- **后台定时巡检**：`APScheduler` 每 60 秒采样一次概览指标推送给前端左上角状态徽章；若任意 GPU 温度、整机功耗或内存越过设置阈值且冷却时间已过，触发 `ProactiveEngine` 告警。
 
 ### 5.3 插件 2：Nextcloud（`nextcloud_plugin.py`）
 配置项：`base_url`、`username`、`app_password`（加密）、`default_calendar`、`notes_dir`（默认 `/Notes`）。
@@ -223,14 +224,15 @@ class ToolDefinition(BaseModel):
    - **输出与缓存**：返回 WAV 音频落盘到 `/app/assets/audio_cache/<msg_id>.wav`（唤醒短语音永久缓存实现 200ms 零延迟播报；普通对话缓存定期 LRU 清理），并通过 WebSocket `audio.play` 推送给前端播放与口型驱动；若开启萤石喇叭喊话，同步经 `PyAV` 转码推送至 `hik_camera.py`。
 2. **低显存 / 纯 CPU 清晰备选：`jingjing_qwen`（Qwen3-TTS · clear）**
    - 可选对接 `jingjing-voice` 的 `speak.py qwen` 封装服务（需安装 SoX；若使用 `Qwen3-TTS-12Hz-0.6B-Base` 低内存模型，必须强制传入 `--dtype bfloat16` 避免概率张量 `inf/nan` 报错）。
-3. **零显存自动降级保底：`edge_tts`**
-   - 当 `tts_fallback_edge=true` 且本地 `8772` 服务未启动、超时（> 15s）或返回非 200 状态码时，自动记录警告日志并无缝降级为 `Edge-TTS`（自动剥离 `[笑]`/`[叹气]`），确保女仆管家绝不“失声”或卡死对话。
+3. **零显存自动降级与“白天 5090 / 晚间关机”快速熔断机制（`edge_tts` / 静音）**
+   - 当 TTS 服务部署在晚上会关机的台式机（如 RTX 5090 主机）上时，必须对 `httpx.AsyncClient` 设置**极短连接超时（`connect=1.5s`，`read=20s`）**与 **60 秒熔断冷却**：一旦探测到 5090 已关机（`ConnectError` / `ConnectTimeout`），立即标记熔断 60 秒并无缝降级为 `Edge-TTS`（或在夜间勿扰时段仅输出文字不发声），绝不让每句话白等十几秒；白天 5090 开机后熔断到期自动恢复满血鲸鱼娘声线，零手动切换。
 
 ### 6.3 `VisionPipeline` & `ProactiveEngine`（`vision_pipeline.py`、`proactive_engine.py`）
 - **L1 在位检测（每 15s，CPU）**：检测画面是否有人，维护状态机：
   - `user_present: bool`、`continuous_sit_minutes: float`、`away_minutes: float`、`is_infrared_night: bool`（检测 RGB 三通道差异均值判断是否为黑白红外夜视）。
   - **关键联动**：当 `away_minutes >= eco_away_timeout_min`（默认 3 分钟）时，经 `EventBus` 广播 `presence.update(status="away")`，通知所有网页端进入节能休眠；当人重新出现时广播 `presence.update(status="present")`，触发前端秒级唤醒。
-- **L2 VLM 语义摘要（按需）**：仅在久坐达到阈值（默认 60 分钟）、深夜（如 00:30 后仍在位）或离座超过 30 分钟刚回来时，将当前内存帧转 Base64 发给配置的本地 VLM 模型生成一句话描述。
+- **L2 VLM 语义摘要（按需 + `llama-swap` 防误切模护栏）**：仅在久坐达到阈值（默认 60 分钟）、深夜（如 00:30 后仍在位）或离座超过 30 分钟刚回来时，将当前内存帧转 Base64 发给多模态模型生成一句话描述。
+  - **关键防坑**：当 `llm.vision_model == "follow_active"`（默认推荐，适配 `serverhost` 的 `llama-swap` 互斥调度）时，视觉请求**必须直接复用当前 `llm.chat_model`**（如自带视觉的 `glm-5.3-flash` 或 `deepseek-v4.1-1214`），**严禁向 `llama-swap` 请求不同模型名导致卸载正在运行的大模型和 500K 前缀缓存**。
 - **L3 主动关怀冷却与防打扰**：检查 `proactive_state` 中的 `dnd_until` 与同类事件 `cooldown`（默认 60 分钟），通过后调用 `AgentOrchestrator` 生成关怀语并按用户是否在线路由到网页或 IM。
 
 ### 6.4 客户端感知的 3D Idle AI（`backend/app/agent/idle_ai.py`）

@@ -1,9 +1,15 @@
 # Optional Phase 3/4 local ML dependencies.
 # Installed only when INSTALL_MEDIA_ML=true is passed as a build arg.
-# Keep this list lightweight until the media pipeline is enabled.
 #
+# T13 audio wake pipeline is CPU-only. Never add onnxruntime-gpu here:
+# VAD and STT must not compete with the host's GPU llama-swap models.
+onnxruntime>=1.19.0
+sherpa-onnx>=1.10.0
+faster-whisper>=1.0.0
+#
+# Optional wake-word model (T13 uses VAD + CPU STT matching by default):
 # openwakeword>=0.6.0
-# onnxruntime>=1.19.0
-# faster-whisper>=1.0.0
+#
+# Vision extras (optional; keep disabled on CPU-only audio hosts):
 # ultralytics>=8.3.0
 # pynvml>=11.5.0

@@ -127,10 +127,10 @@
 ```json
 {
   "llm": {
-    "base_url": "http://host.docker.internal:11434/v1",
-    "api_key": { "configured": true, "masked": "****lama" },
-    "chat_model": "qwen2.5:14b",
-    "vision_model": "qwen2.5vl:7b",
+    "base_url": "http://192.168.0.58:1234/v1",
+    "api_key": { "configured": true, "masked": "****local" },
+    "chat_model": "glm-5.3-flash",
+    "vision_model": "follow_active",
     "temperature": 0.7,
     "max_context_messages": 20
   },

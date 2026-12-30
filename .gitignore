@@ -9,8 +9,15 @@ data/db/*.db-wal
 data/db/*.db-shm
 data/models_cache/*
 !data/models_cache/.gitkeep
+# T13 audio/VAD model weights (download locally; never commit).
+data/models/*
+!data/models/.gitkeep
+!data/models/audio/.gitkeep
 data/assets/audio_cache/*
 !data/assets/audio_cache/.gitkeep
+# T14 jingjing-voice reference masters (third-party; never commit).
+data/tts_refs/*
+!data/tts_refs/.gitkeep
 
 # Third-party models, TTS weights & SDKs (DO NOT REDISTRIBUTE!)
 data/assets/vrm/*

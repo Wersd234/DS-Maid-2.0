@@ -305,7 +305,11 @@ function HardwareCard({
   );
 }
 
-export function TopStatusBar() {
+export function TopStatusBar({
+  onOpenSettings,
+}: {
+  onOpenSettings: () => void;
+}) {
   const health = useAppStore((state) => state.health);
   const healthError = useAppStore((state) => state.healthError);
   const metrics = useAppStore((state) => state.metrics);
@@ -473,13 +477,6 @@ export function TopStatusBar() {
     void setDnd(dndActive ? 0 : 120);
   };
 
-  const handleSettings = (): void => {
-    showToast(
-      "总控设置中心将在后续任务（T08）开放，当前为占位入口",
-      "info",
-    );
-  };
-
   return (
     <header className="top-status-bar pointer-events-none">
       <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
@@ -586,9 +583,9 @@ export function TopStatusBar() {
         <button
           type="button"
           className="glass-pill top-action-button rounded-full px-2.5 py-1.5 text-[11px] font-medium"
-          onClick={handleSettings}
-          title="总控设置中心（占位）"
-          aria-label="总控设置中心（占位）"
+          onClick={onOpenSettings}
+          title="打开总控设置中心"
+          aria-label="打开总控设置中心"
         >
           <Settings className="h-3.5 w-3.5" />
           <span className="hidden lg:inline">设置</span>

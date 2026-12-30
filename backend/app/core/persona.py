@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from collections.abc import Callable, Mapping
 from datetime import datetime
 from pathlib import Path
@@ -33,6 +34,9 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_CARD_FILENAME: Final[str] = "deepseek_maid.yaml"
 CARD_FILE_SUFFIXES: Final[tuple[str, ...]] = (".yaml", ".yml")
+STATIC_TIME_PLACEHOLDER: Final[str] = (
+    "（请以最新一条用户消息开头的时间标注为准）"
+)
 
 _WEEKDAY_NAMES: Final[tuple[str, ...]] = (
     "星期一",
@@ -270,7 +274,7 @@ class PersonaManager:
         cards_dir: str | Path,
         *,
         event_bus: EventBus | None = None,
-        timezone: str = "Asia/Shanghai",
+        timezone: str | None = None,
         now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self._cards_dir = Path(cards_dir)
@@ -280,6 +284,8 @@ class PersonaManager:
         self._card: PersonaCard | None = None
         self._active_filename: str | None = None
 
+        if timezone is None:
+            timezone = os.getenv("TZ", "UTC")
         try:
             self._tzinfo: ZoneInfo | None = (
                 ZoneInfo(timezone) if timezone else None
@@ -357,8 +363,15 @@ class PersonaManager:
         user_title: str | None = None,
         memories: list[str] | None = None,
         vision_context: str | None = None,
+        *,
+        include_current_time: bool = True,
     ) -> str:
-        """Assemble the channel-specific system prompt from the active card."""
+        """Assemble the channel-specific system prompt from the active card.
+
+        ``include_current_time=False`` keeps the prefix cache stable: the
+        exact minute is attached to the latest user message by the
+        orchestrator instead of being embedded in the system prompt.
+        """
         card = self._require_card()
         style_key = self._resolve_channel(channel)
         style = getattr(card.channel_styles, style_key)
@@ -385,10 +398,22 @@ class PersonaManager:
         )
 
         prompt = card.prompts.base_system_prompt
+        if not include_current_time:
+            # The caller places the exact timestamp on the latest user message
+            # so the system prefix remains cacheable across turns.
+            prompt = "\n".join(
+                line
+                for line in prompt.splitlines()
+                if "{{current_time}}" not in line
+            )
         replacements = {
             "{{char_name}}": card.meta.name,
             "{{user_title}}": resolved_title,
-            "{{current_time}}": self._current_time_text(),
+            "{{current_time}}": (
+                self._current_time_text()
+                if include_current_time
+                else STATIC_TIME_PLACEHOLDER
+            ),
             "{{channel_name}}": style_key,
             "{{user_memory}}": memory_text,
             "{{vision_context}}": vision_text,
@@ -400,6 +425,22 @@ class PersonaManager:
         if instruction:
             prompt = prompt.rstrip() + "\n\n" + instruction
         return prompt
+
+    def build_static_system_prompt(
+        self,
+        channel: str,
+        user_title: str | None = None,
+        memories: list[str] | None = None,
+        vision_context: str | None = None,
+    ) -> str:
+        """Build a prompt whose prefix stays stable across turns."""
+        return self.build_system_prompt(
+            channel,
+            user_title,
+            memories,
+            vision_context,
+            include_current_time=False,
+        )
 
     def avatar_binding_payload(self) -> dict[str, Any]:
         """Return the current avatar binding mapping as JSON-ready data."""
@@ -432,6 +473,8 @@ class PersonaManager:
                 if self._tzinfo is not None
                 else now.astimezone()
             )
+        elif self._tzinfo is not None:
+            now = now.astimezone(self._tzinfo)
 
         weekday = _WEEKDAY_NAMES[now.weekday()]
         tz_name = now.tzname() or (

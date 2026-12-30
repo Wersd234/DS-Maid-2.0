@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -9,6 +9,7 @@ import {
 import { ChatHistoryDrawer } from "./components/ChatHistoryDrawer";
 import { ChatInputBar } from "./components/ChatInputBar";
 import { SpeechBubble } from "./components/SpeechBubble";
+import { SettingsModal } from "./components/settings/SettingsModal";
 import StageCanvas from "./components/StageCanvas";
 import { ToolConfirmModal } from "./components/ToolConfirmModal";
 import { TopStatusBar } from "./components/TopStatusBar";
@@ -17,7 +18,10 @@ import {
   bindAppWsEvents,
   useAppStore,
 } from "./store/useAppStore";
-import { bindChatWsEvents } from "./store/useChatStore";
+import {
+  bindChatWsEvents,
+  disposeChatCancellation,
+} from "./store/useChatStore";
 import { useSettingsStore } from "./store/useSettingsStore";
 import type { RenderMode } from "./types/protocol";
 
@@ -66,6 +70,8 @@ function ToastViewport() {
 }
 
 export default function App() {
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
   useEffect(() => {
     const unbindChat = bindChatWsEvents();
     const unbindApp = bindAppWsEvents();
@@ -97,17 +103,24 @@ export default function App() {
     return () => {
       unbindChat();
       unbindApp();
+      disposeChatCancellation();
     };
   }, []);
 
   return (
     <div className="app-shell">
       <StageCanvas />
-      <TopStatusBar />
+      <TopStatusBar
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
       <SpeechBubble />
       <ChatInputBar />
       <ChatHistoryDrawer />
       <ToolConfirmModal />
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+      />
       <ToastViewport />
     </div>
   );

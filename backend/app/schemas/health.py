@@ -25,12 +25,18 @@ class EzvizComponent(_StrictModel):
 
 class AudioWakeComponent(_StrictModel):
     enabled: bool
-    state: str = "idle"
+    state: str = "disabled"
+    stt_backend: str = "sensevoice_onnx"
+    model_ready: bool = False
 
 
 class VisionComponent(_StrictModel):
     enabled: bool
     user_present: bool | None = None
+    presence_status: Literal["unknown", "present", "away"] = "unknown"
+    continuous_sit_minutes: float = 0.0
+    away_minutes: float = 0.0
+    is_infrared_night: bool = False
 
 
 class DiscordComponent(_StrictModel):

@@ -9,7 +9,12 @@ from fastapi.testclient import TestClient
 from app.config import Settings
 from app.core.ws_manager import WSManager
 from app.main import create_app
-from app.tools.avatar_plugin import TOOL_NAME, AvatarPlugin
+from app.tools.avatar_plugin import (
+    APPEARANCE_SCHEMA,
+    MOTIONS,
+    TOOL_NAME,
+    AvatarPlugin,
+)
 from app.tools.registry import (
     RiskLevel,
     ToolArgumentError,
@@ -161,6 +166,18 @@ async def test_avatar_tool_normalizes_mutex_body_and_reset() -> None:
             TOOL_NAME,
             {"body_type": "体型4"},
         )
+    with pytest.raises(ToolArgumentError):
+        await registry.call_tool(
+            TOOL_NAME,
+            {"motion": "狗尾草"},
+        )
+
+
+def test_avatar_motion_enum_excludes_removed_grass() -> None:
+    assert "狗尾草" not in MOTIONS
+    motion_schema = APPEARANCE_SCHEMA["properties"]["motion"]
+    assert isinstance(motion_schema, dict)
+    assert "狗尾草" not in motion_schema["enum"]
 
 
 def test_avatar_appearance_snapshot_is_sent_on_new_hello(

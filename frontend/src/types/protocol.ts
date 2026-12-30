@@ -39,7 +39,6 @@ export type AvatarExpressionName =
 export type AvatarMotionName =
   | "举手"
   | "竖手指"
-  | "狗尾草"
   | "脱袖"
   | "待机";
 
@@ -125,6 +124,8 @@ export interface EzvizComponent {
 export interface AudioWakeComponent {
   enabled: boolean;
   state: string;
+  stt_backend?: string;
+  model_ready?: boolean;
 }
 
 export interface VisionComponent {
@@ -273,6 +274,18 @@ export interface LlmSettings {
   max_context_messages: number;
 }
 
+export interface LlmModelsRequest {
+  base_url?: string;
+  api_key?: string;
+}
+
+export interface LlmModelsResponse {
+  ok: boolean;
+  models: string[];
+  count?: number;
+  message: string;
+}
+
 export interface DisplayEcoSettings {
   render_mode: RenderMode;
   active_vrm_file: string | null;
@@ -307,16 +320,23 @@ export interface EzvizSettings {
 }
 
 export interface AudioSettings {
+  enabled: boolean;
   wake_words: string[];
   wake_sensitivity: number;
   stt_provider: string;
+  stt_backend: string;
+  stt_api_url: string;
+  followup_window_sec: number;
   tts_enabled: boolean;
   tts_provider: string;
   tts_base_url: string;
   jingjing_default_ref: string;
   jingjing_cfg_scale: number;
   tts_fallback_edge: boolean;
+  tts_fallback_provider: string;
   tts_voice_id: string;
+  edge_tts_voice: string;
+  ezviz_speaker_enabled: boolean;
   echo_gate_ms: number;
 }
 
@@ -371,6 +391,10 @@ export interface SettingsTestResponse {
   ok: boolean;
   latency_ms: number | null;
   summary: string;
+  message?: string;
+  provider_used?: string;
+  fallback_used?: boolean;
+  audio_url?: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -583,6 +607,10 @@ export interface ChatSendPayload {
   enable_tts: boolean;
 }
 
+export interface ChatCancelPayload {
+  message_id?: string;
+}
+
 export interface AudioPlaybackStatePayload {
   playing: boolean;
   message_id: string;
@@ -600,6 +628,7 @@ export interface ClientEventPayloadMap {
   "client.hello": ClientHelloPayload;
   "client.eco_state": ClientEcoStatePayload;
   "chat.send": ChatSendPayload;
+  "chat.cancel": ChatCancelPayload;
   "audio.playback_state": AudioPlaybackStatePayload;
   "audio.interrupt": AudioInterruptPayload;
   "tool.confirm_reply": ToolConfirmReplyPayload;
@@ -633,6 +662,7 @@ export interface ChatDonePayload {
   clean_text: string;
   mood: MoodType;
   action: ActionType;
+  cancelled?: boolean;
 }
 
 export interface AvatarStatePayload {
@@ -647,6 +677,9 @@ export interface AudioPlayPayload {
   audio_url: string;
   text: string;
   is_instant_wake: boolean;
+  mood?: string;
+  provider?: string;
+  fallback_used?: boolean;
 }
 
 export interface ToolStatusPayload {
@@ -715,6 +748,7 @@ export const CLIENT_EVENT_TYPES: readonly ClientEventType[] = [
   "client.hello",
   "client.eco_state",
   "chat.send",
+  "chat.cancel",
   "audio.playback_state",
   "audio.interrupt",
   "tool.confirm_reply",

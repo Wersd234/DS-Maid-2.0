@@ -47,7 +47,6 @@ export type Live2dBodySize =
 export type Live2dMotionPreset =
   | "wave"
   | "finger"
-  | "grass"
   | "detach"
   | "idle";
 

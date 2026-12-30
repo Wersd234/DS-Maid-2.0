@@ -6,7 +6,7 @@ import logging
 import os
 import re
 import stat
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -484,6 +484,31 @@ async def test_persona_prompt_time_channel_aliases_and_defaults() -> None:
 
     with pytest.raises(PersonaChannelError):
         manager.build_system_prompt("unknown-channel", "主人", [], None)
+
+
+@pytest.mark.asyncio
+async def test_timezone_defaults_follow_tz_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TZ", "Australia/Sydney")
+    settings = Settings(_env_file=None)
+    assert settings.tz == "Australia/Sydney"
+
+    fixed_now = datetime(
+        2026,
+        12,
+        29,
+        5,
+        9,
+        tzinfo=UTC,
+    )
+    manager = PersonaManager(
+        CARDS_DIR,
+        now_fn=lambda: fixed_now,
+    )
+    await manager.load_default()
+    prompt = manager.build_system_prompt("web_voice", "", [], None)
+    assert "2026-12-29 16:09" in prompt
 
 
 @pytest.mark.asyncio

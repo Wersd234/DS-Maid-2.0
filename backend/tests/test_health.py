@@ -51,8 +51,20 @@ def test_health_returns_contract_shape(tmp_path: Path) -> None:
         "model": "",
     }
     assert body["components"]["ezviz"] == {"enabled": False, "connected": False}
-    assert body["components"]["audio_wake"] == {"enabled": False, "state": "idle"}
-    assert body["components"]["vision"] == {"enabled": False, "user_present": None}
+    assert body["components"]["audio_wake"] == {
+        "enabled": False,
+        "state": "disabled",
+        "stt_backend": "sensevoice_onnx",
+        "model_ready": False,
+    }
+    assert body["components"]["vision"] == {
+        "enabled": False,
+        "user_present": None,
+        "presence_status": "unknown",
+        "continuous_sit_minutes": 0.0,
+        "away_minutes": 0.0,
+        "is_infrared_night": False,
+    }
     assert body["components"]["discord"] == {"enabled": False, "connected": False}
     assert body["components"]["nextcloud"] == {"enabled": False, "connected": False}
     assert body["active_visual_clients"] == 0

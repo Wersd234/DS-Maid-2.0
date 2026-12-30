@@ -201,13 +201,14 @@ TZ=Asia/Shanghai
 # 32-byte url-safe base64 Fernet key，留空则首次启动自动生成并保存到 ./data/db/.master.key
 MAID_MASTER_KEY=
 
-# 默认初始 LLM 连接（可在网页总控设置中心随时覆盖）
-DEFAULT_LLM_BASE_URL=http://host.docker.internal:11434/v1
-DEFAULT_LLM_API_KEY=ollama
-DEFAULT_LLM_MODEL=qwen2.5:14b
+# 默认初始 LLM 连接（serverhost llama-swap 入口，可在网页总控设置中心随时切换）
+DEFAULT_LLM_BASE_URL=http://192.168.0.58:1234/v1
+DEFAULT_LLM_API_KEY=local-token
+DEFAULT_LLM_MODEL=glm-5.3-flash
 
-# jingjing-voice (Breeze TTS 2) 本地 OpenAI 兼容语音服务地址（官方默认端口 8772）
-JINGJING_TTS_BASE_URL=http://host.docker.internal:8772/v1/audio/speech
+# jingjing-voice (Breeze TTS 2) 语音服务地址（可填 5090 台式机局域网 IP 或未来 1060 节点；关机时 1.5s 自动降级）
+JINGJING_TTS_BASE_URL=http://192.168.0.100:8772/v1/audio/speech
+JINGJING_TTS_CONNECT_TIMEOUT_SEC=1.5
 JINGJING_TTS_DEFAULT_REF=xie
 JINGJING_TTS_CFG_SCALE=2.0
 

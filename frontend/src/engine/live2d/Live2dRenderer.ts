@@ -40,8 +40,6 @@ const MAX_DRIVER_DT_MS = 100;
 const IDLE_SHIFT_LIMIT = 0.03;
 const CLICK_REACTION_MS = 1_100;
 const DEFAULT_MOTION_DURATION_SEC = 1.2;
-const GRASS_EASTER_EGG_MIN_MS = 25_000;
-const GRASS_EASTER_EGG_MAX_MS = 55_000;
 
 const IDLE_SHIFT_TARGETS: Record<Exclude<IdleTarget, null>, number> = {
   window: -0.025,
@@ -97,10 +95,6 @@ const MOTION_GROUP_FILES: Readonly<
     "竖手指切出来动画.motion3.json",
     "竖手指切回默认.motion3.json",
   ],
-  Grass: [
-    "狗尾草切换出来.motion3.json",
-    "狗尾草切回默认手.motion3.json",
-  ],
   Detach: ["脱捕.motion3.json"],
 };
 
@@ -112,7 +106,6 @@ const MOTION_PRESETS: Readonly<
 > = {
   wave: { group: "Wave", steps: 2, lean: false },
   finger: { group: "Finger", steps: 2, lean: false },
-  grass: { group: "Grass", steps: 2, lean: false },
   detach: { group: "Detach", steps: 1, lean: false },
   idle: { group: "Idle", steps: 1, lean: false },
 };
@@ -289,14 +282,6 @@ function randomBlinkInterval(): number {
   );
 }
 
-function randomGrassInterval(): number {
-  return (
-    GRASS_EASTER_EGG_MIN_MS +
-    Math.random() *
-      (GRASS_EASTER_EGG_MAX_MS - GRASS_EASTER_EGG_MIN_MS)
-  );
-}
-
 function findMotionTarget(
   fileName: string,
 ): { group: string; index: number } | null {
@@ -371,7 +356,6 @@ export class Live2dRenderer implements IAvatarRenderer {
   private expressionFiles = new Map<string, string>();
   private motionDurations = new Map<string, number[]>();
   private motionSequence: MotionSequence | null = null;
-  private nextGrassAt = 0;
 
   private activeAccessories = new Set<string>(["默认体型"]);
   private bodySize: Live2dBodySize = "默认体型";
@@ -518,8 +502,6 @@ export class Live2dRenderer implements IAvatarRenderer {
       this.driverNow = this.lastDriverAt;
       this.blinkNextAt =
         this.lastDriverAt + randomBlinkInterval();
-      this.nextGrassAt =
-        this.lastDriverAt + randomGrassInterval();
       void this.preloadAccessoryDefinitions();
       this.startIdleMotion();
       void this.refreshEmotionExpression();
@@ -635,8 +617,6 @@ export class Live2dRenderer implements IAvatarRenderer {
       config.steps,
       config.lean,
     );
-    this.nextGrassAt =
-      performance.now() + randomGrassInterval();
   }
 
   public getWardrobeState(): Live2dWardrobeState {
@@ -1268,21 +1248,6 @@ export class Live2dRenderer implements IAvatarRenderer {
     this.startIdleMotion();
   }
 
-  private maybePlayGrassEasterEgg(now: number): void {
-    if (
-      this.motionSequence !== null ||
-      this.action !== "none" ||
-      this.mood !== "normal"
-    ) {
-      return;
-    }
-    if (now < this.nextGrassAt) {
-      return;
-    }
-    this.nextGrassAt = now + randomGrassInterval();
-    this.startMotionSequence("Grass", 2, false);
-  }
-
   // -------------------------------------------------------------------
   // Parameter driver
   // -------------------------------------------------------------------
@@ -1364,7 +1329,6 @@ export class Live2dRenderer implements IAvatarRenderer {
     }
 
     this.advanceMotionSequence(now);
-    this.maybePlayGrassEasterEgg(now);
     this.positionModel();
   }
 

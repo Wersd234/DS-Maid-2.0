@@ -65,6 +65,30 @@ BUILTIN_PLUGIN_IDS: Final[tuple[str, ...]] = (
 RISK_LEVELS: Final[frozenset[str]] = frozenset({"L1", "L2", "L3"})
 DEFAULT_VISION_MODEL: Final[str] = "follow_active"
 MCP_PLUGIN_PREFIX: Final[str] = "mcp:"
+_AUDIO_STT_ALIASES: Final[dict[str, str]] = {
+    "sensevoice": "sensevoice_onnx",
+    "sensevoice-small": "sensevoice_onnx",
+    "sensevoice_onnx": "sensevoice_onnx",
+    "faster-whisper": "faster_whisper",
+    "faster_whisper": "faster_whisper",
+    "whisper": "faster_whisper",
+    "openai_whisper": "openai_whisper_api",
+    "openai_whisper_api": "openai_whisper_api",
+    "whisper_api": "openai_whisper_api",
+    "http": "openai_whisper_api",
+}
+_DEFAULT_WAKE_WORDS: Final[tuple[str, ...]] = (
+    "大肥鱼",
+    "小鲸鱼",
+    "deepseek",
+    "ds",
+    "深汐",
+)
+_LEGACY_WAKE_WORDS: Final[list[str]] = [
+    "大肥鱼",
+    "DS",
+    "DeepSeek",
+]
 
 BUILTIN_PLUGIN_META: Final[dict[str, dict[str, Any]]] = {
     "harness": {
@@ -166,6 +190,25 @@ class AudioSection(_StrictModel):
     tts_fallback_edge: bool
     tts_voice_id: str
     echo_gate_ms: int = Field(ge=0)
+    enabled: bool = False
+    stt_backend: str = "sensevoice_onnx"
+    stt_model_dir: str = "/app/data/models/audio"
+    stt_api_url: str = ""
+    vad_silence_ms: int = Field(default=800, ge=100, le=5000)
+    vad_speech_min_ms: int = Field(default=300, ge=0, le=2000)
+    followup_window_sec: float = Field(
+        default=10.0,
+        gt=0.0,
+        le=120.0,
+    )
+    echo_tail_ms: int = Field(default=500, ge=0, le=5000)
+    max_segment_sec: float = Field(default=15.0, gt=0.0, le=60.0)
+    vad_backend: str = "auto"
+    tts_fallback_provider: str = "edge_tts"
+    edge_tts_voice: str = "zh-CN-XiaoyiNeural"
+    edge_tts_speed: float = Field(default=1.05, gt=0.0, le=3.0)
+    edge_tts_pitch: str = "+2Hz"
+    ezviz_speaker_enabled: bool = False
 
 
 class VisionSection(_StrictModel):
@@ -175,6 +218,7 @@ class VisionSection(_StrictModel):
     cooldown_minutes: int = Field(ge=0)
     privacy_quiet_start: str = Field(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
     privacy_quiet_end: str = Field(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    detector_model: str = ""
 
 
 SECTION_MODELS: Final[dict[str, type[BaseModel]]] = {
@@ -298,10 +342,10 @@ class SettingsStore:
             port=554,
             username=settings.ezviz_user,
             verification_code=ezviz_code,
-            stream_path="/h264/ch1/sub/av_stream",
+            stream_path="/h264/ch1/main/av_stream",
         )
         audio = AudioSection(
-            wake_words=["大肥鱼", "DS", "DeepSeek"],
+            wake_words=list(_DEFAULT_WAKE_WORDS),
             wake_sensitivity=0.6,
             stt_provider="sensevoice",
             tts_enabled=True,
@@ -312,14 +356,30 @@ class SettingsStore:
             tts_fallback_edge=True,
             tts_voice_id="zh-CN-XiaoxiaoNeural",
             echo_gate_ms=500,
+            enabled=settings.enable_audio_wake,
+            stt_backend="sensevoice_onnx",
+            stt_model_dir="/app/data/models/audio",
+            stt_api_url="",
+            vad_silence_ms=800,
+            vad_speech_min_ms=300,
+            followup_window_sec=10.0,
+            echo_tail_ms=500,
+            max_segment_sec=15.0,
+            vad_backend="auto",
+            tts_fallback_provider="edge_tts",
+            edge_tts_voice="zh-CN-XiaoyiNeural",
+            edge_tts_speed=1.05,
+            edge_tts_pitch="+2Hz",
+            ezviz_speaker_enabled=False,
         )
         vision = VisionSection(
             enabled=settings.enable_vision,
-            sample_interval_sec=15,
-            sit_remind_minutes=60,
+            sample_interval_sec=settings.vision_sample_interval_sec,
+            sit_remind_minutes=settings.vision_sedentary_threshold_min,
             cooldown_minutes=60,
             privacy_quiet_start="23:30",
             privacy_quiet_end="07:30",
+            detector_model=settings.vision_detector_model,
         )
         return {
             "llm": llm.model_dump(mode="json"),
@@ -339,6 +399,7 @@ class SettingsStore:
                 "app_password": None,
                 "default_calendar": "primary",
                 "notes_dir": "/Notes",
+                "verify_ssl": True,
             }
         if plugin_id == "discord":
             return {
@@ -367,7 +428,7 @@ class SettingsStore:
         defaults = self._default_sections()[section]
         stored = await self._read_section_row(section)
         try:
-            return merge_config_preserving_secrets(
+            merged = merge_config_preserving_secrets(
                 defaults,
                 stored,
                 self.cipher,
@@ -376,6 +437,33 @@ class SettingsStore:
             raise SettingsValidationError(str(exc)) from exc
         except CryptoError as exc:
             raise SettingsStoreError(str(exc)) from exc
+        if section == "audio" and isinstance(stored, Mapping):
+            if (
+                "stt_backend" not in stored
+                and stored.get("wake_words")
+                in (None, _LEGACY_WAKE_WORDS)
+            ):
+                merged["wake_words"] = list(_DEFAULT_WAKE_WORDS)
+            if "stt_backend" not in stored and "stt_provider" in stored:
+                provider = str(stored.get("stt_provider") or "")
+                merged["stt_backend"] = _AUDIO_STT_ALIASES.get(
+                    provider.strip().lower(),
+                    provider.strip(),
+                )
+            if "echo_tail_ms" not in stored and "echo_gate_ms" in stored:
+                merged["echo_tail_ms"] = stored.get("echo_gate_ms")
+            if (
+                "tts_fallback_provider" not in stored
+                and "tts_fallback_edge" in stored
+            ):
+                merged["tts_fallback_provider"] = (
+                    "edge_tts"
+                    if bool(stored.get("tts_fallback_edge"))
+                    else "silent"
+                )
+            if "edge_tts_voice" not in stored and "tts_voice_id" in stored:
+                merged["edge_tts_voice"] = stored.get("tts_voice_id")
+        return merged
 
     async def get_section(
         self,
@@ -410,6 +498,36 @@ class SettingsStore:
         section = self._require_section(section)
         if not isinstance(incoming, Mapping):
             raise SettingsValidationError("settings payload must be an object")
+        incoming_dict = dict(incoming)
+        if section == "audio":
+            # The existing frontend edits stt_provider / echo_gate_ms while
+            # T13's canonical fields are stt_backend / echo_tail_ms.  Mirror
+            # legacy edits only when the caller did not send the new field.
+            if "stt_provider" in incoming_dict and "stt_backend" not in incoming_dict:
+                provider = str(incoming_dict.get("stt_provider") or "")
+                incoming_dict["stt_backend"] = _AUDIO_STT_ALIASES.get(
+                    provider.strip().lower(),
+                    provider.strip(),
+                )
+            if "echo_gate_ms" in incoming_dict and "echo_tail_ms" not in incoming_dict:
+                incoming_dict["echo_tail_ms"] = incoming_dict["echo_gate_ms"]
+            if (
+                "tts_fallback_edge" in incoming_dict
+                and "tts_fallback_provider" not in incoming_dict
+            ):
+                incoming_dict["tts_fallback_provider"] = (
+                    "edge_tts"
+                    if bool(incoming_dict.get("tts_fallback_edge"))
+                    else "silent"
+                )
+            if (
+                "tts_voice_id" in incoming_dict
+                and "edge_tts_voice" not in incoming_dict
+            ):
+                incoming_dict["edge_tts_voice"] = incoming_dict.get(
+                    "tts_voice_id"
+                )
+        incoming = incoming_dict
 
         existing = await self.get_section_raw(section)
         try:
@@ -461,6 +579,37 @@ class SettingsStore:
     async def get_llm_runtime(self) -> dict[str, Any]:
         """Return the LLM section with decrypted credentials."""
         return await self.get_section("llm", masked=False)
+
+    async def get_ezviz_runtime(self) -> dict[str, Any]:
+        """Return the EZVIZ section with the decrypted verification code."""
+        return await self.get_section("ezviz", masked=False)
+
+    async def get_audio_runtime(self) -> dict[str, Any]:
+        """Return the audio section for the CPU wake-word pipeline."""
+        return await self.get_section("audio", masked=False)
+
+    async def get_vision_runtime(self) -> dict[str, Any]:
+        """Return the vision section for the CPU in-place pipeline."""
+        return await self.get_section("vision", masked=False)
+
+    async def get_proactive_runtime(self) -> dict[str, Any]:
+        """Return effective proactive care cooldown and alert thresholds."""
+        vision = await self.get_section("vision", masked=False)
+        cooldown = vision.get("cooldown_minutes")
+        return {
+            "cooldown_minutes": int(
+                cooldown
+                if cooldown is not None
+                else self.settings.proactive_cooldown_min
+            ),
+            "return_greeting_min": self.settings.proactive_return_greeting_min,
+            "late_night_start": self.settings.proactive_late_night_start,
+            "late_night_end": self.settings.proactive_late_night_end,
+            "gpu_temp_c": self.settings.proactive_gpu_temp_c,
+            "cpu_temp_c": self.settings.proactive_cpu_temp_c,
+            "memory_percent": self.settings.proactive_memory_percent,
+            "power_watts": self.settings.proactive_power_watts,
+        }
 
     @staticmethod
     def llm_configured(config: Mapping[str, Any]) -> bool:
@@ -634,6 +783,11 @@ class SettingsStore:
             raise SettingsValidationError("plugin config must be an object")
 
         incoming_config = {} if config is None else dict(config)
+        if plugin_id == "nextcloud" and "verify_ssl" in incoming_config:
+            if not isinstance(incoming_config["verify_ssl"], bool):
+                raise SettingsValidationError(
+                    "nextcloud verify_ssl must be a boolean"
+                )
         try:
             merged_config = merge_config_preserving_secrets(
                 record["config"],

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Final
@@ -14,6 +15,10 @@ APP_VERSION: Final[str] = "0.1.0"
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_DATA_DIR = _REPO_ROOT / "data"
+
+
+def _default_timezone() -> str:
+    return os.getenv("TZ", "UTC")
 
 
 class Settings(BaseSettings):
@@ -33,7 +38,7 @@ class Settings(BaseSettings):
 
     # Deployment
     maid_port: int = Field(default=8080, ge=1, le=65535)
-    tz: str = "Asia/Shanghai"
+    tz: str = Field(default_factory=_default_timezone)
     maid_master_key: SecretStr = SecretStr("")
 
     # Runtime mount paths
@@ -50,8 +55,15 @@ class Settings(BaseSettings):
     default_llm_base_url: str = "http://host.docker.internal:11434/v1"
     default_llm_api_key: SecretStr = SecretStr("ollama")
     default_llm_model: str = "qwen2.5:14b"
+    llm_temperature: float = Field(default=0.7, ge=0.0, le=2.0)
+    llm_timeout_s: float = Field(default=60.0, gt=0.0, le=600.0)
+    max_context_messages: int = Field(default=20, ge=1, le=200)
+    llm_top_memories: int = Field(default=10, ge=1, le=100)
     llm_probe_timeout_s: float = Field(default=1.0, ge=0.1, le=5.0)
     llm_probe_cache_ttl_s: float = Field(default=15.0, ge=0.0, le=300.0)
+    tool_confirm_timeout_s: float = Field(default=120.0, gt=0.0, le=600.0)
+    idle_ai_interval_min_s: float = Field(default=25.0, gt=0.0)
+    idle_ai_interval_max_s: float = Field(default=45.0, gt=0.0)
 
     # jingjing-voice (Breeze TTS 2) local OpenAI-compatible endpoint
     jingjing_tts_base_url: str = "http://host.docker.internal:8772/v1/audio/speech"
@@ -63,11 +75,26 @@ class Settings(BaseSettings):
     ezviz_user: str = "admin"
     ezviz_verification_code: SecretStr = SecretStr("")
     hik_bridge_url: str = "http://host.docker.internal:8001"
+    hik_bridge_token: SecretStr = SecretStr("")
+    hik_sdk_dir: str = "/app/sdk"
 
     # Feature switches
     install_media_ml: bool = False
     enable_audio_wake: bool = False
     enable_vision: bool = False
+    vision_sample_interval_sec: float = Field(default=15.0, gt=0.0)
+    vision_sedentary_threshold_min: int = Field(default=60, ge=0)
+    vision_frame_max_age_sec: float = Field(default=30.0, gt=0.0)
+    vision_presence_debounce_samples: int = Field(default=2, ge=1)
+    vision_detector_model: str = ""
+    proactive_cooldown_min: int = Field(default=60, ge=0)
+    proactive_return_greeting_min: int = Field(default=30, ge=0)
+    proactive_late_night_start: str = "00:30"
+    proactive_late_night_end: str = "05:00"
+    proactive_gpu_temp_c: float = Field(default=85.0, gt=0.0)
+    proactive_cpu_temp_c: float = Field(default=90.0, gt=0.0)
+    proactive_memory_percent: float = Field(default=95.0, gt=0.0, le=100.0)
+    proactive_power_watts: float = Field(default=1200.0, gt=0.0)
 
     @property
     def llm_configured(self) -> bool:

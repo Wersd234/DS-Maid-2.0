@@ -108,7 +108,13 @@ def test_settings_defaults_encryption_mask_and_hot_refresh(
         )
         assert legacy_mode.status_code == 200
         assert legacy_mode.json()["render_mode"] == "live2d"
-        assert body["audio"]["wake_words"] == ["大肥鱼", "DS", "DeepSeek"]
+        assert body["audio"]["wake_words"] == [
+            "大肥鱼",
+            "小鲸鱼",
+            "deepseek",
+            "ds",
+            "深汐",
+        ]
         assert body["vision"]["sample_interval_sec"] == 15
 
         old_client = app.state.llm_client
@@ -813,3 +819,260 @@ def test_memories_crud_and_proactive_dnd(tmp_path: Path) -> None:
         assert deleted.json()["deleted"] is True
         assert client.get("/api/memories").json()["items"] == []
         assert client.delete(f"/api/memories/{memory_id}").status_code == 404
+
+
+def test_llm_models_endpoint_lists_upstream_models(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    settings = _settings(tmp_path)
+    app = create_app(settings)
+    requests: list[tuple[str, dict[str, str]]] = []
+    client_options: list[dict[str, Any]] = []
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self) -> dict[str, Any]:
+            return {
+                "data": [
+                    {"id": "model-b"},
+                    {"id": "model-a"},
+                    {"id": "model-b"},
+                ]
+            }
+
+    class FakeAsyncClient:
+        def __init__(self, **kwargs: Any) -> None:
+            client_options.append(kwargs)
+
+        async def __aenter__(self) -> FakeAsyncClient:
+            return self
+
+        async def __aexit__(self, *args: Any) -> bool:
+            del args
+            return False
+
+        async def get(
+            self,
+            url: str,
+            headers: dict[str, str] | None = None,
+        ) -> FakeResponse:
+            requests.append((url, dict(headers or {})))
+            return FakeResponse()
+
+    monkeypatch.setattr(
+        routes_settings.httpx,
+        "AsyncClient",
+        FakeAsyncClient,
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/settings/llm/models",
+            json={
+                "base_url": "http://new-llm.invalid/v1/",
+                "api_key": "fresh-key",
+            },
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body == {
+            "ok": True,
+            "models": ["model-a", "model-b"],
+            "count": 2,
+            "message": "已获取 2 个可用模型",
+        }
+        assert requests == [
+            (
+                "http://new-llm.invalid/v1/models",
+                {
+                    "Accept": "application/json",
+                    "Authorization": "Bearer fresh-key",
+                },
+            )
+        ]
+        assert client_options
+        assert client_options[0]["timeout"] == 8.0
+        assert client_options[0]["follow_redirects"] is False
+        assert "fresh-key" not in response.text
+
+
+def test_llm_models_endpoint_redacts_401_and_timeout(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    settings = _settings(tmp_path)
+    app = create_app(settings)
+    secret = "super-secret-models-key"
+
+    class FakeResponse:
+        def __init__(self, status_code: int) -> None:
+            self.status_code = status_code
+
+        def json(self) -> dict[str, Any]:
+            return {"error": "unauthorized"}
+
+    class UnauthorizedClient:
+        def __init__(self, **kwargs: Any) -> None:
+            del kwargs
+
+        async def __aenter__(self) -> UnauthorizedClient:
+            return self
+
+        async def __aexit__(self, *args: Any) -> bool:
+            del args
+            return False
+
+        async def get(
+            self,
+            url: str,
+            headers: dict[str, str] | None = None,
+        ) -> FakeResponse:
+            del url, headers
+            return FakeResponse(401)
+
+    class TimeoutClient:
+        def __init__(self, **kwargs: Any) -> None:
+            del kwargs
+
+        async def __aenter__(self) -> TimeoutClient:
+            return self
+
+        async def __aexit__(self, *args: Any) -> bool:
+            del args
+            return False
+
+        async def get(
+            self,
+            url: str,
+            headers: dict[str, str] | None = None,
+        ) -> FakeResponse:
+            del url, headers
+            raise routes_settings.httpx.ReadTimeout("timed out")
+
+    with TestClient(app) as client:
+        monkeypatch.setattr(
+            routes_settings.httpx,
+            "AsyncClient",
+            UnauthorizedClient,
+        )
+        unauthorized = client.post(
+            "/api/settings/llm/models",
+            json={
+                "base_url": "http://llm.invalid/v1",
+                "api_key": secret,
+            },
+        )
+        assert unauthorized.status_code == 200
+        unauthorized_body = unauthorized.json()
+        assert unauthorized_body["ok"] is False
+        assert unauthorized_body["models"] == []
+        assert "401" in unauthorized_body["message"]
+        assert secret not in unauthorized.text
+
+        monkeypatch.setattr(
+            routes_settings.httpx,
+            "AsyncClient",
+            TimeoutClient,
+        )
+        timeout = client.post(
+            "/api/settings/llm/models",
+            json={
+                "base_url": "http://llm.invalid/v1",
+                "api_key": secret,
+            },
+        )
+        assert timeout.status_code == 200
+        timeout_body = timeout.json()
+        assert timeout_body["ok"] is False
+        assert timeout_body["models"] == []
+        assert "超时" in timeout_body["message"]
+        assert secret not in timeout.text
+
+
+def test_llm_models_endpoint_reuses_stored_api_key(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    settings = _settings(tmp_path)
+    app = create_app(settings)
+    requests: list[tuple[str, dict[str, str]]] = []
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self) -> dict[str, Any]:
+            return {"data": [{"id": "test-model"}]}
+
+    class FakeAsyncClient:
+        def __init__(self, **kwargs: Any) -> None:
+            del kwargs
+
+        async def __aenter__(self) -> FakeAsyncClient:
+            return self
+
+        async def __aexit__(self, *args: Any) -> bool:
+            del args
+            return False
+
+        async def get(
+            self,
+            url: str,
+            headers: dict[str, str] | None = None,
+        ) -> FakeResponse:
+            requests.append((url, dict(headers or {})))
+            return FakeResponse()
+
+    stored_key = "stored-secret-9999"
+    monkeypatch.setattr(
+        routes_settings.httpx,
+        "AsyncClient",
+        FakeAsyncClient,
+    )
+    with TestClient(app) as client:
+        updated = client.put(
+            "/api/settings/llm",
+            json={"api_key": stored_key},
+        )
+        assert updated.status_code == 200
+
+        no_body = client.post("/api/settings/llm/models")
+        assert no_body.status_code == 200
+        assert requests[-1] == (
+            "http://llm.invalid/v1/models",
+            {
+                "Accept": "application/json",
+                "Authorization": f"Bearer {stored_key}",
+            },
+        )
+        assert no_body.json()["ok"] is True
+        assert stored_key not in no_body.text
+
+        masked = client.post(
+            "/api/settings/llm/models",
+            json={
+                "base_url": "http://new-llm.invalid/v1",
+                "api_key": "****9999",
+            },
+        )
+        assert masked.status_code == 200
+        assert requests[-1] == (
+            "http://new-llm.invalid/v1/models",
+            {
+                "Accept": "application/json",
+                "Authorization": f"Bearer {stored_key}",
+            },
+        )
+
+        override = client.post(
+            "/api/settings/llm/models",
+            json={"api_key": "override-key"},
+        )
+        assert override.status_code == 200
+        assert requests[-1] == (
+            "http://llm.invalid/v1/models",
+            {
+                "Accept": "application/json",
+                "Authorization": "Bearer override-key",
+            },
+        )

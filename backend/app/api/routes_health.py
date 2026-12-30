@@ -5,9 +5,10 @@ from __future__ import annotations
 import logging
 import time
 from datetime import datetime
+from typing import Any
 
 import httpx
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, FastAPI, HTTPException, Request
 
 from app.config import APP_VERSION, Settings
 from app.schemas.health import (
@@ -80,14 +81,110 @@ async def _llm_connected(settings: Settings) -> bool:
     return connected
 
 
+async def refresh_system_metrics(app: FastAPI) -> dict[str, Any]:
+    """Sample Harness metrics once and cache them on ``app.state``."""
+    harness = getattr(app.state, "harness", None)
+    if harness is None:
+        raise RuntimeError("Harness plugin is not initialised")
+    metrics = await harness.collect_metrics()
+    app.state.system_metrics = metrics
+    return metrics
+
+
+def build_system_metrics_event(
+    metrics: dict[str, Any],
+) -> dict[str, Any]:
+    """Build the lightweight ``system.metrics`` WebSocket payload."""
+    gpu = metrics.get("gpu") or {}
+    gpu_temp = gpu.get("temp_c") if isinstance(gpu, dict) else None
+    memory_percent = metrics.get("memory_percent")
+    cpu_temp = metrics.get("cpu_temp_c")
+
+    alert: str | None = None
+    if gpu_temp is not None and float(gpu_temp) >= 85.0:
+        alert = "gpu_hot"
+    elif memory_percent is not None and float(memory_percent) >= 95.0:
+        alert = "memory_high"
+    elif cpu_temp is not None and float(cpu_temp) >= 90.0:
+        alert = "cpu_hot"
+
+    return {
+        "cpu_percent": metrics.get("cpu_percent"),
+        "cpu_temp_c": cpu_temp,
+        "memory_percent": memory_percent,
+        "gpu_temp_c": gpu_temp,
+        "psu_power_watts": metrics.get("psu_power_watts"),
+        "alert": alert,
+    }
+
+
 @router.get("/health", response_model=HealthResponse)
 async def get_health(request: Request) -> HealthResponse:
     settings: Settings = getattr(request.app.state, "settings", None) or Settings()
 
-    active_clients = int(getattr(request.app.state, "active_visual_clients", 0))
+    ws_manager = getattr(request.app.state, "ws_manager", None)
+    if ws_manager is not None:
+        active_clients = int(ws_manager.active_visual_clients)
+    else:
+        active_clients = int(
+            getattr(request.app.state, "active_visual_clients", 0)
+        )
     dnd_until = getattr(request.app.state, "dnd_until", None)
     if dnd_until is not None and not isinstance(dnd_until, datetime):
         dnd_until = None
+    discord_plugin = getattr(
+        request.app.state,
+        "discord_plugin",
+        None,
+    )
+    discord_enabled = bool(
+        getattr(discord_plugin, "is_enabled", False)
+    )
+    discord_connected = bool(
+        getattr(discord_plugin, "is_connected", False)
+    )
+    ezviz_stream = getattr(request.app.state, "ezviz_stream", None)
+    ezviz_enabled = bool(
+        getattr(ezviz_stream, "is_enabled", settings.ezviz_enabled)
+    )
+    ezviz_connected = bool(
+        getattr(ezviz_stream, "is_connected", False)
+    )
+    audio_pipeline = getattr(request.app.state, "audio_pipeline", None)
+    if audio_pipeline is not None and hasattr(audio_pipeline, "get_status"):
+        try:
+            audio_status = audio_pipeline.get_status()
+        except Exception:  # noqa: BLE001 - health must not fail
+            audio_status = {}
+    else:
+        audio_status = {}
+    audio_enabled = bool(
+        audio_status.get("enabled", settings.enable_audio_wake)
+    )
+    audio_state = str(
+        audio_status.get("state")
+        or ("disabled" if not audio_enabled else "standby")
+    )
+    audio_stt_backend = str(
+        audio_status.get("stt_backend") or "sensevoice_onnx"
+    )
+    audio_model_ready = bool(audio_status.get("model_ready", False))
+    vision_pipeline = getattr(request.app.state, "vision_pipeline", None)
+    if vision_pipeline is not None and hasattr(vision_pipeline, "get_status"):
+        try:
+            vision_status = vision_pipeline.get_status()
+        except Exception:  # noqa: BLE001 - health must not fail
+            vision_status = {}
+    else:
+        vision_status = {}
+    vision_enabled = bool(
+        vision_status.get("enabled", settings.enable_vision)
+    )
+    presence_status = str(
+        vision_status.get("presence_status") or "unknown"
+    )
+    if presence_status not in {"unknown", "present", "away"}:
+        presence_status = "unknown"
 
     return HealthResponse(
         status="ok",
@@ -99,20 +196,56 @@ async def get_health(request: Request) -> HealthResponse:
                 model=settings.default_llm_model,
             ),
             ezviz=EzvizComponent(
-                enabled=settings.ezviz_enabled,
-                connected=False,
+                enabled=ezviz_enabled,
+                connected=ezviz_connected,
             ),
             audio_wake=AudioWakeComponent(
-                enabled=settings.enable_audio_wake,
-                state="idle",
+                enabled=audio_enabled,
+                state=audio_state,
+                stt_backend=audio_stt_backend,
+                model_ready=audio_model_ready,
             ),
             vision=VisionComponent(
-                enabled=settings.enable_vision,
-                user_present=None,
+                enabled=vision_enabled,
+                user_present=vision_status.get("user_present"),
+                presence_status=presence_status,
+                continuous_sit_minutes=float(
+                    vision_status.get("continuous_sit_minutes", 0.0)
+                    or 0.0
+                ),
+                away_minutes=float(
+                    vision_status.get("away_minutes", 0.0) or 0.0
+                ),
+                is_infrared_night=bool(
+                    vision_status.get("is_infrared_night", False)
+                ),
             ),
-            discord=DiscordComponent(enabled=False, connected=False),
+            discord=DiscordComponent(
+                enabled=discord_enabled,
+                connected=discord_connected,
+            ),
             nextcloud=NextcloudComponent(enabled=False, connected=False),
         ),
         active_visual_clients=active_clients,
         dnd_until=dnd_until,
     )
+
+
+@router.get("/system/metrics")
+async def get_system_metrics(request: Request) -> dict[str, Any]:
+    """Return the latest Harness hardware snapshot (contract section 2.1)."""
+    metrics = getattr(request.app.state, "system_metrics", None)
+    if metrics is None:
+        try:
+            metrics = await refresh_system_metrics(request.app)
+        except Exception as exc:
+            logger.warning("System metrics unavailable: %s", exc)
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "METRICS_UNAVAILABLE",
+                    "message": "硬件指标暂不可用",
+                    "detail": str(exc),
+                },
+            ) from exc
+    return metrics

@@ -56,7 +56,6 @@ const MOTION_PRESETS: ReadonlyArray<{
 }> = [
   { preset: "wave", label: "举手", title: "播放抬手 / 放手动作" },
   { preset: "finger", label: "竖食指", title: "播放竖起手指动作" },
-  { preset: "grass", label: "狗尾草", title: "播放狗尾草动作" },
   { preset: "detach", label: "脱袖", title: "播放脱捕动作（原文件：脱捕.motion3.json）" },
 ];
 

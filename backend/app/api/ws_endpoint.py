@@ -39,6 +39,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     ws_manager: WSManager = app.state.ws_manager
     orchestrator = getattr(app.state, "orchestrator", None)
     avatar_plugin = getattr(app.state, "avatar_plugin", None)
+    audio_pipeline = getattr(app.state, "audio_pipeline", None)
 
     await websocket.accept()
     connection = await ws_manager.connect(websocket)
@@ -156,6 +157,32 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         str(exc),
                     )
 
+            elif event_type == "chat.cancel":
+                if orchestrator is None:
+                    await _send_error(
+                        ws_manager,
+                        connection.client_id,
+                        "ORCHESTRATOR_UNAVAILABLE",
+                        "对话编排器尚未就绪",
+                    )
+                    continue
+                session_id = payload.get("session_id") or "main"
+                if not isinstance(session_id, str) or not session_id.strip():
+                    session_id = "main"
+                message_id = payload.get("message_id")
+                if message_id is not None and not isinstance(
+                    message_id,
+                    str,
+                ):
+                    await _send_error(
+                        ws_manager,
+                        connection.client_id,
+                        "INVALID_CANCEL_PAYLOAD",
+                        "chat.cancel.message_id 必须是字符串",
+                    )
+                    continue
+                orchestrator.cancel_current(session_id=session_id)
+
             elif event_type == "audio.playback_state":
                 playing = payload.get("playing")
                 if not isinstance(playing, bool):
@@ -171,13 +198,20 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     playing,
                     message_id=payload.get("message_id"),
                 )
-                app.state.tts_playing = ws_manager.is_tts_playing()
+                aggregate_playing = bool(
+                    ws_manager.is_tts_playing()
+                )
+                app.state.tts_playing = aggregate_playing
+                if audio_pipeline is not None:
+                    audio_pipeline.set_tts_playing(aggregate_playing)
 
             elif event_type == "audio.interrupt":
                 await ws_manager.clear_audio_playback(
                     connection.client_id
                 )
                 app.state.tts_playing = False
+                if audio_pipeline is not None:
+                    audio_pipeline.clear_echo_gate()
 
             elif event_type == "tool.confirm_reply":
                 audit_id = payload.get("audit_id")

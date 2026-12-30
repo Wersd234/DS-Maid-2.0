@@ -38,6 +38,17 @@ services:
       - ./data/character_cards:/app/character_cards
       - ./data/assets:/app/assets
       - ./data/models_cache:/app/models_cache
+      # T13 CPU STT/VAD models (e.g. SenseVoiceSmall int8, Silero VAD,
+      # faster-whisper). Never bake model weights into the image.
+      - ./data/models:/app/data/models
+      # T14 10s reference masters for jingjing-voice Breeze TTS
+      # (ref_jing_xie_10s.wav / ref_jing_10s.wav). Copied from the
+      # jingjing-voice repo; never commit third-party audio.
+      - ./data/tts_refs:/app/data/tts_refs:ro
+      # Optional Linux x64 HCNetSDK (libhcnetsdk.so + HCNetSDKCom/).
+      # Without it the backend automatically falls back to the Windows bridge
+      # or rtsp_only mode. Place the SDK in ./data/sdk/linux64 on the host.
+      - ./data/sdk/linux64:/app/sdk:ro
       # Linux 宿主机只读硬件探针不放在默认编排里，避免 Windows Docker Desktop
       # 挂载 /proc、/sys 时出现路径异常。需要使用宿主机探针时叠加：
       #   docker compose -f docker-compose.yml -f docker-compose.host-probe.yml up -d

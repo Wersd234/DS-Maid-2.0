@@ -65,7 +65,6 @@ const MOTION_PRESET_BY_NAME: Record<
 > = {
   举手: "wave",
   竖手指: "finger",
-  狗尾草: "grass",
   脱袖: "detach",
   待机: "idle",
 };
@@ -149,6 +148,7 @@ function resolveLive2dAssetUrl(
  */
 function findLive2dModelAsset(
   assets: AssetsListResponse,
+  preferredPath: string | null = null,
 ): AssetItem | null {
   const items = Array.isArray(assets.items) ? assets.items : [];
   const candidates = items.filter(
@@ -156,7 +156,21 @@ function findLive2dModelAsset(
       item.category === "live2d" &&
       item.path.toLowerCase().endsWith(".model3.json"),
   );
+  const normalizedPreferred = preferredPath
+    ?.replace(/\\/g, "/")
+    .replace(/^\/+/, "")
+    .trim();
+  const selected =
+    normalizedPreferred !== undefined && normalizedPreferred.length > 0
+      ? candidates.find(
+          (item) =>
+            item.path === normalizedPreferred ||
+            item.path === `live2d/${normalizedPreferred}` ||
+            item.path.endsWith(`/${normalizedPreferred}`),
+        )
+      : undefined;
   const preferred =
+    selected ??
     candidates.find((item) =>
       item.path.includes("DeepSeek免费公皮"),
     ) ??
@@ -296,6 +310,10 @@ export default function StageCanvas() {
   );
   const targetFps = useSettingsStore(
     (state) => state.settings?.display_eco.target_fps ?? 30,
+  );
+  const activeLive2dModel = useSettingsStore(
+    (state) =>
+      state.settings?.display_eco.active_live2d_model ?? null,
   );
   const ecoAutoEnabled = useSettingsStore(
     (state) => state.settings?.display_eco.eco_auto_enabled ?? true,
@@ -471,7 +489,10 @@ export default function StageCanvas() {
         if (cancelled) {
           return;
         }
-        const asset = findLive2dModelAsset(assets);
+        const asset = findLive2dModelAsset(
+          assets,
+          activeLive2dModel,
+        );
         if (asset === null) {
           throw new Error(
             "未发现可用的 Live2D 模型：请将包含 .model3.json 的模型文件夹放入 data/assets/live2d/。",
@@ -612,7 +633,7 @@ export default function StageCanvas() {
 
     void setupLive2d();
     return cleanup;
-  }, [renderMode]);
+  }, [renderMode, activeLive2dModel]);
 
   useEffect(() => {
     rendererRef.current?.setTargetFps(targetFps);
