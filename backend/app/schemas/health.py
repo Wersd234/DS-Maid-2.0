@@ -39,6 +39,14 @@ class VisionComponent(_StrictModel):
     is_infrared_night: bool = False
 
 
+class TrackingComponent(_StrictModel):
+    active: bool = False
+    target: str = ""
+    phase: str = "IDLE_LOST"
+    last_speed: int = 0
+    model_ready: bool = False
+
+
 class DiscordComponent(_StrictModel):
     enabled: bool
     connected: bool
@@ -64,3 +72,4 @@ class HealthResponse(_StrictModel):
     components: HealthComponents
     active_visual_clients: int = Field(default=0, ge=0)
     dnd_until: datetime | None = None
+    tracking: TrackingComponent | None = None

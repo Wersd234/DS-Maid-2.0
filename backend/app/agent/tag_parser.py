@@ -45,13 +45,13 @@ ALLOWED_ACTIONS: Final[frozenset[str]] = frozenset(ACTION_VALUES)
 VALID_MOODS: Final[frozenset[str]] = ALLOWED_MOODS
 VALID_ACTIONS: Final[frozenset[str]] = ALLOWED_ACTIONS
 
-# Kept byte-for-byte aligned with docs/02_BACKEND_SPEC.md section 3.2.
 TAG_PATTERN = re.compile(
-    r"^\s*(?:\[mood:([a-z_]+)\])?\s*(?:\[action:([a-z_]+)\])?\s*",
+    r"^\s*(?:\[mood:\s*([^\]]*)\])?\s*"
+    r"(?:\[action:\s*([^\]]*)\])?\s*",
     re.IGNORECASE,
 )
 
-_CONTROL_TAG_RE = re.compile(r"\[(?:mood|action):[^\[\]]*\]?", re.IGNORECASE)
+_CONTROL_TAG_RE = re.compile(r"\[(?:mood|action):\s*[^\]]*\]?", re.IGNORECASE)
 _INLINE_EVENT_RE = re.compile(r"\[(?:笑|叹气)\]")
 _MARKDOWN_LINK_RE = re.compile(
     r"!\[([^\]]*)\]\([^)]*\)|\[([^\]]+)\]\([^)]*\)"
@@ -64,8 +64,52 @@ _MARKDOWN_CHAR_RE = re.compile(r"[*#`]")
 _WHITESPACE_RE = re.compile(r"\s+")
 
 _NEED_MORE = object()
-_MALFORMED = object()
 _CONTINUE = object()
+
+MOOD_SYNONYMS: Final[dict[str, str]] = {
+    "困": "sleepy",
+    "困倦": "sleepy",
+    "犯困": "sleepy",
+    "累": "sleepy",
+    "开心": "happy",
+    "高兴": "happy",
+    "愉快": "happy",
+    "兴奋": "happy",
+    "鼓腮": "pout",
+    "生气": "pout",
+    "傲娇": "pout",
+    "不满": "pout",
+    "气": "pout",
+    "思考": "thinking",
+    "思索": "thinking",
+    "疑惑": "thinking",
+    "担心": "worried",
+    "担忧": "worried",
+    "关切": "worried",
+    "难过": "worried",
+    "正常": "normal",
+    "平静": "normal",
+    "普通": "normal",
+    "自然": "normal",
+}
+ACTION_SYNONYMS: Final[dict[str, str]] = {
+    "待机": "none",
+    "无": "none",
+    "站立": "none",
+    "静止": "none",
+    "挥手": "wave",
+    "招手": "wave",
+    "打招呼": "wave",
+    "鞠躬": "bow",
+    "行礼": "bow",
+    "记录": "note",
+    "记笔记": "note",
+    "写字": "note",
+    "提醒": "remind",
+    "警告": "remind",
+    "坐下": "sit",
+    "坐": "sit",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,18 +139,24 @@ class TagParseResult:
 def _normalise_mood(raw: str | None) -> MoodType:
     if raw is None:
         return "normal"
-    value = raw.lower()
+    value = raw.strip().lower()
     if value in ALLOWED_MOODS:
         return cast(MoodType, value)
+    mapped = MOOD_SYNONYMS.get(value)
+    if mapped in ALLOWED_MOODS:
+        return cast(MoodType, mapped)
     return "normal"
 
 
 def _normalise_action(raw: str | None) -> ActionType:
     if raw is None:
         return "none"
-    value = raw.lower()
+    value = raw.strip().lower()
     if value in ALLOWED_ACTIONS:
         return cast(ActionType, value)
+    mapped = ACTION_SYNONYMS.get(value)
+    if mapped in ALLOWED_ACTIONS:
+        return cast(ActionType, mapped)
     return "none"
 
 
@@ -127,20 +177,16 @@ def parse_tags(text: str) -> TagParseResult:
 def _scan_tag(text: str, prefix: str) -> tuple[str, str] | object:
     """Scan a tag whose opener already matched ``prefix``.
 
-    Returns ``(value, remainder)``, ``_NEED_MORE`` if the closing bracket has
-    not arrived, or ``_MALFORMED`` if a character outside ``[a-z_]`` appears.
+    Returns ``(value, remainder)`` or ``_NEED_MORE`` if the closing bracket
+    has not arrived.  Any character except ``]`` (Chinese, spaces, emoji, …)
+    is accepted so an invalid value is still stripped and downgraded.
     """
     index = len(prefix)
     start = index
     while index < len(text):
         char = text[index]
         if char == "]":
-            if index == start:
-                return _MALFORMED
             return text[start:index], text[index + 1 :]
-        is_ascii_letter = ("a" <= char.lower() <= "z")
-        if not is_ascii_letter and char != "_":
-            return _MALFORMED
         index += 1
     return _NEED_MORE
 
@@ -282,8 +328,6 @@ class StreamTagBuffer:
                     self._emit_state()
                     return ""
                 return _NEED_MORE
-            if parsed is _MALFORMED:
-                return self._resolve_body(text)
             value, rest = parsed
             self._mood = _normalise_mood(value)
             self._pending = rest
@@ -298,8 +342,6 @@ class StreamTagBuffer:
                     self._emit_state()
                     return ""
                 return _NEED_MORE
-            if parsed is _MALFORMED:
-                return self._resolve_body(text)
             value, rest = parsed
             self._action = _normalise_action(value)
             self._pending = rest
@@ -327,8 +369,6 @@ class StreamTagBuffer:
                     self._emit_state()
                     return ""
                 return _NEED_MORE
-            if parsed is _MALFORMED:
-                return self._resolve_body(text)
             value, rest = parsed
             self._action = _normalise_action(value)
             self._pending = rest

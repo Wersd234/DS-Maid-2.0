@@ -43,6 +43,7 @@ from app.core.persona import (
 from app.core.settings_store import SettingsStore, SettingsStoreError
 from app.core.ws_manager import WSManager
 from app.media.audio_pipeline import AudioPipeline, AudioPipelineConfig
+from app.media.auto_tracker import AutoTracker
 from app.media.ezviz_stream import (
     EzvizStreamConfig,
     EzvizStreamService,
@@ -101,6 +102,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.mcp_bridge = None
     app.state.ezviz_stream = None
     app.state.hik_camera = None
+    app.state.auto_tracker = None
     app.state.camera_plugin = None
     app.state.tts_service = None
     app.state.vision_pipeline = None
@@ -129,6 +131,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     mcp_bridge: MCPBridge | None = None
     ezviz_stream: EzvizStreamService | None = None
     hik_camera: HikCameraController | None = None
+    auto_tracker: AutoTracker | None = None
     camera_plugin: CameraPlugin | None = None
     audio_pipeline: AudioPipeline | None = None
     try:
@@ -293,6 +296,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
         hik_camera.set_event_loop(loop)
         hik_camera.start()
+        auto_tracker = AutoTracker(
+            stream=ezviz_stream,
+            hik=hik_camera,
+            models_dir=settings.data_dir / "models" / "vision",
+        )
+        app.state.auto_tracker = auto_tracker
 
         vision_pipeline = VisionPipeline(
             stream=ezviz_stream,
@@ -308,7 +317,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.vision_pipeline = vision_pipeline
 
         registry = ToolRegistry()
-        camera_plugin = CameraPlugin(ezviz_stream, hik_camera)
+        camera_plugin = CameraPlugin(
+            ezviz_stream,
+            hik_camera,
+            auto_tracker,
+            settings_store=settings_store,
+            llm_client_getter=lambda: app.state.llm_client,
+            vision_pipeline=vision_pipeline,
+        )
         camera_plugin.register(
             registry,
             enabled=bool(ezviz_config.get("enabled")),
@@ -545,6 +561,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     )
             if orchestrator is not None:
                 await orchestrator.shutdown()
+            if auto_tracker is not None:
+                try:
+                    await auto_tracker.stop()
+                except Exception as exc:
+                    logger.warning(
+                        "Auto tracker could not stop: %s",
+                        type(exc).__name__,
+                    )
             if hik_camera is not None:
                 try:
                     await asyncio.to_thread(hik_camera.stop)
@@ -699,6 +723,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.mcp_bridge = None
     app.state.ezviz_stream = None
     app.state.hik_camera = None
+    app.state.auto_tracker = None
     app.state.camera_plugin = None
     app.state.tts_service = None
     app.state.vision_pipeline = None

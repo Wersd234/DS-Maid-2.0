@@ -34,20 +34,6 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_CARD_FILENAME: Final[str] = "deepseek_maid.yaml"
 CARD_FILE_SUFFIXES: Final[tuple[str, ...]] = (".yaml", ".yml")
-STATIC_TIME_PLACEHOLDER: Final[str] = (
-    "（请以最新一条用户消息开头的时间标注为准）"
-)
-
-_WEEKDAY_NAMES: Final[tuple[str, ...]] = (
-    "星期一",
-    "星期二",
-    "星期三",
-    "星期四",
-    "星期五",
-    "星期六",
-    "星期日",
-)
-
 CHANNEL_STYLE_ALIASES: Final[dict[str, str]] = {
     "web_voice": "web_voice",
     "web_text": "web_voice",
@@ -366,15 +352,17 @@ class PersonaManager:
         *,
         include_current_time: bool = True,
     ) -> str:
-        """Assemble the channel-specific system prompt from the active card.
+        """Assemble the cache-stable system prompt from the active card.
 
-        ``include_current_time=False`` keeps the prefix cache stable: the
-        exact minute is attached to the latest user message by the
-        orchestrator instead of being embedded in the system prompt.
+        The system message is intentionally channel-independent and contains
+        only the static card body plus long-term memories.  The timestamp,
+        channel name, channel instruction and per-turn vision context are
+        attached to the newest user message by the orchestrator.  The
+        ``vision_context`` / ``include_current_time`` parameters are retained
+        for backwards-compatible callers but are deliberately ignored.
         """
         card = self._require_card()
-        style_key = self._resolve_channel(channel)
-        style = getattr(card.channel_styles, style_key)
+        self._resolve_channel(channel)
 
         resolved_title = (
             user_title.strip()
@@ -391,39 +379,25 @@ class PersonaManager:
             if memory_lines
             else "（暂无长期记忆）"
         )
-        vision_text = (
-            vision_context.strip()
-            if isinstance(vision_context, str) and vision_context.strip()
-            else "（暂无视觉环境摘要）"
-        )
-
         prompt = card.prompts.base_system_prompt
-        if not include_current_time:
-            # The caller places the exact timestamp on the latest user message
-            # so the system prefix remains cacheable across turns.
-            prompt = "\n".join(
-                line
-                for line in prompt.splitlines()
-                if "{{current_time}}" not in line
-            )
+        # Custom cards must not reintroduce the dynamic placeholders either.
+        dynamic_placeholders = (
+            "{{current_time}}",
+            "{{channel_name}}",
+            "{{vision_context}}",
+        )
+        prompt = "\n".join(
+            line
+            for line in prompt.splitlines()
+            if not any(token in line for token in dynamic_placeholders)
+        )
         replacements = {
             "{{char_name}}": card.meta.name,
             "{{user_title}}": resolved_title,
-            "{{current_time}}": (
-                self._current_time_text()
-                if include_current_time
-                else STATIC_TIME_PLACEHOLDER
-            ),
-            "{{channel_name}}": style_key,
             "{{user_memory}}": memory_text,
-            "{{vision_context}}": vision_text,
         }
         for placeholder, replacement in replacements.items():
             prompt = prompt.replace(placeholder, replacement)
-
-        instruction = style.instruction.strip()
-        if instruction:
-            prompt = prompt.rstrip() + "\n\n" + instruction
         return prompt
 
     def build_static_system_prompt(
@@ -442,6 +416,13 @@ class PersonaManager:
             include_current_time=False,
         )
 
+    def channel_instruction(self, channel: str) -> str:
+        """Return the card's format instruction for the user-message prefix."""
+        card = self._require_card()
+        style_key = self._resolve_channel(channel)
+        style = getattr(card.channel_styles, style_key)
+        return style.instruction.strip()
+
     def avatar_binding_payload(self) -> dict[str, Any]:
         """Return the current avatar binding mapping as JSON-ready data."""
         return self._require_card().avatar_binding.model_dump(mode="json")
@@ -458,31 +439,6 @@ class PersonaManager:
         if style_key is None:
             raise PersonaChannelError(f"unsupported channel {channel!r}")
         return style_key
-
-    def _current_time_text(self) -> str:
-        if self._now_fn is not None:
-            now = self._now_fn()
-        elif self._tzinfo is not None:
-            now = datetime.now(self._tzinfo)
-        else:
-            now = datetime.now().astimezone()
-
-        if now.tzinfo is None:
-            now = (
-                now.replace(tzinfo=self._tzinfo)
-                if self._tzinfo is not None
-                else now.astimezone()
-            )
-        elif self._tzinfo is not None:
-            now = now.astimezone(self._tzinfo)
-
-        weekday = _WEEKDAY_NAMES[now.weekday()]
-        tz_name = now.tzname() or (
-            self._tzinfo.key if self._tzinfo is not None else "local"
-        )
-        return (
-            f"{now.strftime('%Y-%m-%d %H:%M')} {weekday}（{tz_name}）"
-        )
 
     def _resolve_card_path(self, requested: str) -> Path:
         if (

@@ -6,6 +6,7 @@
 onnxruntime>=1.19.0
 sherpa-onnx>=1.10.0
 faster-whisper>=1.0.0
+opencv-python-headless>=4.10.0
 #
 # Optional wake-word model (T13 uses VAD + CPU STT matching by default):
 # openwakeword>=0.6.0

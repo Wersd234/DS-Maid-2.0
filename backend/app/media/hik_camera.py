@@ -44,6 +44,8 @@ SPEED_MIN: Final[int] = 1
 SPEED_MAX: Final[int] = 7
 BRIDGE_TOKEN_HEADER: Final[str] = "X-Bridge-Token"
 DEFAULT_BRIDGE_TIMEOUT_S: Final[float] = 2.0
+DEFAULT_CONTINUOUS_TTL_S: Final[float] = 0.8
+WATCHDOG_POLL_S: Final[float] = 0.05
 
 PTZ_COMMANDS: Final[dict[str, int]] = {
     "up": 21,
@@ -482,6 +484,9 @@ class HikCameraController:
         self._last_error: str | None = None
         self._active_direction: str | None = None
         self._active_speed = 4
+        self._continuous_direction: str | None = None
+        self._continuous_speed = 4
+        self._continuous_deadline = 0.0
 
     # ------------------------------------------------------------------
     # Public state
@@ -511,6 +516,9 @@ class HikCameraController:
             ),
             "initialized": self._initialized.is_set(),
             "last_error": self._last_error,
+            "continuous_direction": self._continuous_direction,
+            "continuous_speed": self._continuous_speed,
+            "continuous_active": self._continuous_direction is not None,
         }
 
     def start(self, config: HikCameraConfig | None = None) -> None:
@@ -752,6 +760,82 @@ class HikCameraController:
     async def goto_preset(self, preset_index: int) -> dict[str, Any]:
         return await self._preset_request("goto", preset_index)
 
+    async def ptz_start_continuous(
+        self,
+        direction: str,
+        speed: int = 4,
+        *,
+        ttl_s: float = DEFAULT_CONTINUOUS_TTL_S,
+    ) -> dict[str, Any]:
+        """Queue an immediate continuous PTZ start with watchdog TTL.
+
+        The call never waits for the SDK / bridge round-trip.  The worker
+        thread extends the watchdog deadline on every refresh and sends STOP
+        automatically if no refresh arrives before it expires.
+        """
+        normalized = str(direction).strip().lower()
+        if normalized not in PTZ_COMMANDS:
+            return {
+                "status": "error",
+                "message": f"未知云台方向: {direction!r}",
+            }
+        if self._mode == "rtsp_only":
+            return {
+                "status": "error",
+                "message": "云台不可用：当前为 rtsp_only 模式",
+                "mode": self._mode,
+            }
+        if self._worker is None or not self._worker.is_alive():
+            return {
+                "status": "error",
+                "message": "云台控制线程尚未就绪",
+                "mode": self._mode,
+            }
+        try:
+            ttl = min(5.0, max(0.1, float(ttl_s)))
+        except (TypeError, ValueError):
+            ttl = DEFAULT_CONTINUOUS_TTL_S
+        speed_value = clamp_speed(speed)
+        self._queue.put(
+            _PtzCommand(
+                action="continuous",
+                payload={
+                    "direction": normalized,
+                    "speed": speed_value,
+                    "ttl_s": ttl,
+                },
+            )
+        )
+        return {
+            "status": "ok",
+            "direction": normalized,
+            "speed": speed_value,
+            "ttl_s": ttl,
+            "queued": True,
+            "mode": self._mode,
+        }
+
+    async def ptz_stop(self) -> dict[str, Any]:
+        """Queue an urgent STOP (the watchdog is a second safety layer)."""
+        if self._mode == "rtsp_only":
+            return {
+                "status": "error",
+                "message": "云台不可用：当前为 rtsp_only 模式",
+                "mode": self._mode,
+            }
+        if self._worker is None or not self._worker.is_alive():
+            return {
+                "status": "error",
+                "message": "云台控制线程尚未就绪",
+                "mode": self._mode,
+            }
+        self._queue.put(_PtzCommand(action="continuous_stop", payload={}))
+        return {
+            "status": "ok",
+            "queued": True,
+            "mode": self._mode,
+        }
+
     async def set_preset(self, preset_index: int) -> dict[str, Any]:
         return await self._preset_request("set", preset_index)
 
@@ -832,6 +916,9 @@ class HikCameraController:
         self._last_error = None
         self._sdk = None
         self._active_direction = None
+        self._continuous_direction = None
+        self._continuous_speed = 4
+        self._continuous_deadline = 0.0
         self._drain_commands("云台控制器正在重启")
         thread = threading.Thread(
             target=self._worker_loop,
@@ -881,7 +968,11 @@ class HikCameraController:
         self._initialized.set()
         try:
             while not self._stop_event.is_set():
-                command = self._queue.get()
+                try:
+                    command = self._queue.get(timeout=WATCHDOG_POLL_S)
+                except queue.Empty:
+                    self._watchdog()
+                    continue
                 if command.action == "shutdown":
                     break
                 if command.action == "move":
@@ -892,12 +983,19 @@ class HikCameraController:
                     result = self._execute_preset(
                         command.payload,
                     )
+                elif command.action == "continuous":
+                    result = self._execute_continuous(
+                        command.payload,
+                    )
+                elif command.action == "continuous_stop":
+                    result = self._execute_continuous_stop()
                 else:
                     result = {
                         "status": "error",
                         "message": "未知云台指令",
                     }
                 _resolve_future(command.future, result)
+                self._watchdog()
         finally:
             self._cleanup_transport()
             self._initialized.set()
@@ -978,12 +1076,18 @@ class HikCameraController:
             except Exception:  # noqa: BLE001 - best effort STOP
                 pass
             self._active_direction = None
+        self._continuous_direction = None
+        self._continuous_deadline = 0.0
         try:
             sdk.shutdown()
         except Exception:  # noqa: BLE001 - cleanup
             pass
 
     def _execute_move(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if self._continuous_direction is not None:
+            self._execute_continuous_stop()
+        else:
+            self._clear_continuous()
         direction = str(payload.get("direction") or "").lower()
         duration = clamp_duration_ms(payload.get("duration_ms"))
         speed = clamp_speed(payload.get("speed"))
@@ -1075,9 +1179,168 @@ class HikCameraController:
             "status": "error",
             "message": "云台不可用：当前为 rtsp_only 模式",
             "mode": self._mode,
+            }
+
+    def _execute_continuous(
+        self,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        direction = str(payload.get("direction") or "").lower()
+        speed = clamp_speed(payload.get("speed"))
+        try:
+            ttl = min(5.0, max(0.1, float(payload.get("ttl_s"))))
+        except (TypeError, ValueError):
+            ttl = DEFAULT_CONTINUOUS_TTL_S
+        if direction not in PTZ_COMMANDS:
+            return {
+                "status": "error",
+                "message": f"未知云台方向: {direction!r}",
+            }
+        if self._mode == "linux_sdk" and self._sdk is not None:
+            sdk = self._sdk
+            if (
+                self._continuous_direction == direction
+                and self._continuous_speed == speed
+            ):
+                self._continuous_deadline = self._clock() + ttl
+                return {
+                    "status": "ok",
+                    "direction": direction,
+                    "speed": speed,
+                    "refreshed": True,
+                    "mode": "linux_sdk",
+                }
+            if (
+                self._continuous_direction is not None
+                and self._continuous_direction != direction
+            ):
+                try:
+                    sdk.ptz_move(
+                        self._continuous_direction,
+                        speed=self._continuous_speed,
+                        stop=True,
+                    )
+                except Exception:  # noqa: BLE001 - best effort old STOP
+                    pass
+            try:
+                started = bool(
+                    sdk.ptz_move(
+                        direction,
+                        speed=speed,
+                        stop=False,
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001 - SDK error
+                self._clear_continuous()
+                return {
+                    "status": "error",
+                    "message": f"云台连续控制失败（{type(exc).__name__}）",
+                    "mode": "linux_sdk",
+                }
+            if not started:
+                self._clear_continuous()
+                error_code = (
+                    sdk.get_last_error()
+                    if hasattr(sdk, "get_last_error")
+                    else 0
+                )
+                return {
+                    "status": "error",
+                    "message": (
+                        "HCNetSDK 云台连续启动失败"
+                        f"（error={error_code}）"
+                    ),
+                    "mode": "linux_sdk",
+                }
+            self._active_direction = direction
+            self._active_speed = speed
+            self._continuous_direction = direction
+            self._continuous_speed = speed
+            self._continuous_deadline = self._clock() + ttl
+            return {
+                "status": "ok",
+                "direction": direction,
+                "speed": speed,
+                "mode": "linux_sdk",
+            }
+        if self._mode == "bridge":
+            # The bridge /ptz endpoint is bounded and auto-stops; use TTL as
+            # its duration so a lost tracker still stops automatically.
+            result = self._bridge_request(
+                "/ptz",
+                {
+                    "direction": direction,
+                    "duration_ms": int(ttl * 1000),
+                    "speed": speed,
+                },
+                timeout=max(self._bridge_timeout(), ttl + 2.0),
+            )
+            if result.get("ok"):
+                return {
+                    "status": "ok",
+                    "direction": direction,
+                    "speed": speed,
+                    "mode": "bridge",
+                }
+            return {
+                "status": "error",
+                "message": str(
+                    result.get("message") or "Windows Bridge 连续控制失败"
+                ),
+                "mode": self._mode,
+            }
+        return {
+            "status": "error",
+            "message": "云台不可用：当前为 rtsp_only 模式",
+            "mode": self._mode,
         }
 
+    def _execute_continuous_stop(self) -> dict[str, Any]:
+        direction = self._continuous_direction
+        speed = self._continuous_speed
+        self._continuous_direction = None
+        self._continuous_deadline = 0.0
+        if self._mode == "linux_sdk" and self._sdk is not None:
+            sdk = self._sdk
+            if direction is None:
+                direction = self._active_direction
+            if direction is not None:
+                try:
+                    sdk.ptz_move(
+                        direction,
+                        speed=speed,
+                        stop=True,
+                    )
+                except Exception:  # noqa: BLE001 - mandatory STOP
+                    pass
+            self._active_direction = None
+            return {
+                "status": "ok",
+                "stopped": bool(direction),
+                "mode": "linux_sdk",
+            }
+        return {
+            "status": "ok",
+            "stopped": False,
+            "mode": self._mode,
+        }
+
+    def _watchdog(self) -> None:
+        if self._continuous_direction is None:
+            return
+        if self._continuous_deadline <= 0.0:
+            return
+        if self._clock() >= self._continuous_deadline:
+            self._execute_continuous_stop()
+
+    def _clear_continuous(self) -> None:
+        self._continuous_direction = None
+        self._continuous_speed = 4
+        self._continuous_deadline = 0.0
+
     def _execute_preset(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if self._continuous_direction is not None:
+            self._execute_continuous_stop()
         action = str(payload.get("preset_action") or "goto")
         index = int(payload.get("preset_index") or 0)
         if action not in PRESET_COMMANDS:

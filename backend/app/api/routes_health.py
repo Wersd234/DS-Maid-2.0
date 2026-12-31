@@ -19,6 +19,7 @@ from app.schemas.health import (
     HealthResponse,
     LlmComponent,
     NextcloudComponent,
+    TrackingComponent,
     VisionComponent,
 )
 
@@ -185,6 +186,24 @@ async def get_health(request: Request) -> HealthResponse:
     )
     if presence_status not in {"unknown", "present", "away"}:
         presence_status = "unknown"
+    auto_tracker = getattr(request.app.state, "auto_tracker", None)
+    tracking_status: dict[str, Any] = {}
+    if auto_tracker is not None:
+        try:
+            getter = getattr(auto_tracker, "get_status", None)
+            if callable(getter):
+                tracking_status = getter()
+            elif hasattr(auto_tracker, "status"):
+                tracking_status = auto_tracker.status()
+        except Exception:  # noqa: BLE001 - health must not fail
+            tracking_status = {}
+    tracking = TrackingComponent(
+        active=bool(tracking_status.get("active", False)),
+        target=str(tracking_status.get("target", "")),
+        phase=str(tracking_status.get("phase", "IDLE_LOST")),
+        last_speed=int(tracking_status.get("last_speed", 0) or 0),
+        model_ready=bool(tracking_status.get("model_ready", False)),
+    )
 
     return HealthResponse(
         status="ok",
@@ -228,6 +247,7 @@ async def get_health(request: Request) -> HealthResponse:
         ),
         active_visual_clients=active_clients,
         dnd_until=dnd_until,
+        tracking=tracking,
     )
 
 

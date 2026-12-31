@@ -14,6 +14,9 @@ data/models_cache/*
 data/models/*
 !data/models/.gitkeep
 !data/models/audio/.gitkeep
+!data/models/vision/
+data/models/vision/*
+!data/models/vision/.gitkeep
 data/assets/audio_cache/*
 !data/assets/audio_cache/.gitkeep
 # T14 jingjing-voice reference masters (third-party; never commit).

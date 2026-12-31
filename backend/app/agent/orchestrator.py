@@ -1,9 +1,10 @@
 """Core agent orchestration: streaming replies, tool calls and L3 approval.
 
-The orchestrator keeps the system prompt cache-friendly: the persona card and
-enabled long-term memories form a stable prefix, while the exact timestamp and
-channel are attached to the newest user message only.  The database continues
-to store the user's original clean text.
+The orchestrator keeps the system prompt byte-stable: only the static persona
+card body and enabled long-term memories are sent as ``system``.  The exact
+timestamp, channel name, channel instruction and per-turn vision context are
+attached to the newest user message only, so channel switches share the same
+KV prefix.  The database continues to store the user's original clean text.
 """
 
 from __future__ import annotations
@@ -249,15 +250,34 @@ class AgentOrchestrator:
                 channel,
                 self.user_title,
                 memory_lines,
-                self.vision_context,
                 include_current_time=False,
             )
         return builder(
             channel,
             self.user_title,
             memory_lines,
-            self.vision_context,
         )
+
+    def _channel_instruction(self, channel: str) -> str:
+        getter = getattr(self.persona, "channel_instruction", None)
+        if not callable(getter):
+            return ""
+        return str(getter(channel) or "").strip()
+
+    def _build_user_prefix(self, now: datetime, channel: str) -> str:
+        parts = [self.format_time_header(now, channel)]
+        instruction = self._channel_instruction(channel)
+        if instruction:
+            parts.append(f"[通道指令]\n{instruction}")
+        vision = (
+            self.vision_context.strip()
+            if isinstance(self.vision_context, str)
+            and self.vision_context.strip()
+            else ""
+        )
+        if vision:
+            parts.append(f"[视觉参考]\n{vision}")
+        return "\n".join(parts)
 
     async def _build_llm_messages(
         self,
@@ -274,7 +294,7 @@ class AgentOrchestrator:
         memories = await self.memory_service.get_enabled_memories()
         memory_lines = self.memory_service.format_memory_context(memories)
         system_prompt = self._build_system_prompt(channel, memory_lines)
-        header = self.format_time_header(now, channel)
+        header = self._build_user_prefix(now, channel)
 
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt},

@@ -448,12 +448,15 @@ async def test_persona_manager_loads_default_card_and_builds_prompt() -> None:
     assert card.meta.name in prompt
     assert "喜欢红茶" in prompt
     assert "晚上十一点睡觉" in prompt
-    assert "书桌旁有人" in prompt
-    assert card.channel_styles.web_voice.instruction.strip() in prompt
-    assert "web_voice" in prompt
+    assert "书桌旁有人" not in prompt
+    assert card.channel_styles.web_voice.instruction.strip() not in prompt
+    assert "web_voice" not in prompt
     assert re.search(
         r"\d{4}-\d{2}-\d{2} \d{2}:\d{2} 星期[一二三四五六日]",
         prompt,
+    ) is None
+    assert manager.channel_instruction("web_voice") == (
+        card.channel_styles.web_voice.instruction.strip()
     )
 
 
@@ -475,12 +478,15 @@ async def test_persona_prompt_time_channel_aliases_and_defaults() -> None:
     card = await manager.load_default()
 
     prompt = manager.build_system_prompt("im_discord", "", [], None)
-    assert "2026-12-29 16:09 星期二" in prompt
-    assert "im_chat" in prompt
-    assert card.channel_styles.im_chat.instruction.strip() in prompt
+    assert "2026-12-29 16:09 星期二" not in prompt
+    assert "im_chat" not in prompt
+    assert card.channel_styles.im_chat.instruction.strip() not in prompt
     assert card.identity.default_user_title in prompt
     assert "（暂无长期记忆）" in prompt
-    assert "（暂无视觉环境摘要）" in prompt
+    assert "（暂无视觉环境摘要）" not in prompt
+    assert manager.channel_instruction("im_discord") == (
+        card.channel_styles.im_chat.instruction.strip()
+    )
 
     with pytest.raises(PersonaChannelError):
         manager.build_system_prompt("unknown-channel", "主人", [], None)
@@ -508,7 +514,10 @@ async def test_timezone_defaults_follow_tz_environment(
     )
     await manager.load_default()
     prompt = manager.build_system_prompt("web_voice", "", [], None)
-    assert "2026-12-29 16:09" in prompt
+    # The system prefix must not embed the time; the orchestrator owns the
+    # timestamp on the newest user message.
+    assert "2026-12-29 16:09" not in prompt
+    assert "当前时间" not in prompt
 
 
 @pytest.mark.asyncio
@@ -531,7 +540,10 @@ async def test_persona_hot_reload_and_invalid_reload_keeps_previous_card(
 
     first = await manager.load_default()
     assert first.meta.name == "热更新鲸鱼娘"
-    assert "热更新后的语音指令" in manager.build_system_prompt(
+    assert "热更新后的语音指令" in manager.channel_instruction(
+        "web_voice",
+    )
+    assert "热更新后的语音指令" not in manager.build_system_prompt(
         "web_voice",
         "主人",
         [],
@@ -582,6 +594,39 @@ def test_parse_tags_validates_whitelist_and_downgrades_invalid() -> None:
     assert parsed.mood == "normal"
     assert parsed.action == "none"
     assert parsed.clean_text == "你好主人"
+
+
+def test_parse_chinese_synonym_tags_and_stream_never_leak() -> None:
+    parsed = parse_tags("[mood:困][action:待机]三点四十八了")
+    assert parsed.mood == "sleepy"
+    assert parsed.action == "none"
+    assert parsed.clean_text == "三点四十八了"
+    assert "mood" not in parsed.clean_text
+    assert "action" not in parsed.clean_text
+
+    text = "[mood:困][action:待机]三点四十八了"
+    for split in range(len(text) + 1):
+        states: list[TagState] = []
+        buffer = StreamTagBuffer(states.append)
+        delta = (
+            buffer.feed(text[:split])
+            + buffer.feed(text[split:])
+            + buffer.flush()
+        )
+        assert delta == "三点四十八了"
+        assert buffer.clean_text == "三点四十八了"
+        assert states == [TagState("sleepy", "none")]
+    assert sanitize_for_tts(text, "edge_tts") == "三点四十八了"
+    assert sanitize_for_tts(text, "jingjing_breeze") == "三点四十八了"
+
+    invalid = parse_tags("[mood: 完全非法 ][action: ???]你好")
+    assert invalid.mood == "normal"
+    assert invalid.action == "none"
+    assert invalid.clean_text == "你好"
+    assert sanitize_for_tts(
+        "[mood: 完全非法 ][action: ???]你好",
+        "edge_tts",
+    ) == "你好"
 
 
 def test_stream_tag_buffer_handles_truncated_mood_prefix() -> None:

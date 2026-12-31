@@ -530,6 +530,11 @@ async def test_system_prompt_cache_is_stable_and_time_is_on_user_message(
         assert system_first.index("喜欢红茶") < system_first.index(
             "早上七点起床"
         )
+        card = orchestrator.persona.card
+        web_instruction = (
+            card.channel_styles.web_voice.instruction.strip()
+        )
+        assert web_instruction not in system_first
 
         first_user = [
             message
@@ -545,6 +550,8 @@ async def test_system_prompt_cache_is_stable_and_time_is_on_user_message(
             "[当前时间: 2026-12-29 周二 16:09 | 通道: web_voice]"
         )
         assert first_user.endswith("第一句")
+        assert web_instruction in first_user
+        assert "[通道指令]" in first_user
         assert second_user.startswith(
             "[当前时间: 2026-12-29 周二 16:16 | 通道: web_voice]"
         )
@@ -555,6 +562,72 @@ async def test_system_prompt_cache_is_stable_and_time_is_on_user_message(
             "WHERE role = 'user' ORDER BY rowid"
         )
         assert [row["content"] for row in rows] == ["第一句", "第二句"]
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_system_prompt_is_byte_stable_across_channels_with_vision(
+    tmp_path: Path,
+) -> None:
+    fake_llm = FakeLLM(
+        [
+            [LLMDelta(content="[mood:normal][action:none]好的。")],
+            [LLMDelta(content="[mood:pout][action:remind]起来活动一下。")],
+        ]
+    )
+    orchestrator, db, _, memory_service, _, _ = await _setup(
+        tmp_path,
+        fake_llm,
+    )
+    try:
+        await memory_service.save_memory(
+            "preference",
+            "喜欢红茶",
+            importance=5,
+        )
+        await orchestrator.handle_user_message("第一句", "web_voice")
+        orchestrator.vision_context = (
+            "画面观察：桌上有一杯红茶，屋里已关灯。"
+        )
+        await orchestrator.handle_user_message(
+            "主动提醒",
+            "proactive_alert",
+        )
+
+        web_messages = fake_llm.calls[0]["messages"]
+        proactive_messages = fake_llm.calls[1]["messages"]
+        web_system = web_messages[0]["content"]
+        proactive_system = proactive_messages[0]["content"]
+        vision_text = "画面观察：桌上有一杯红茶，屋里已关灯。"
+        assert web_system == proactive_system
+        assert "通道指令" not in web_system
+        assert vision_text not in web_system
+
+        card = orchestrator.persona.card
+        web_user = [
+            message["content"]
+            for message in web_messages
+            if message["role"] == "user"
+        ][-1]
+        proactive_user = [
+            message["content"]
+            for message in proactive_messages
+            if message["role"] == "user"
+        ][-1]
+        assert card.channel_styles.web_voice.instruction.strip() in web_user
+        assert (
+            card.channel_styles.proactive_alert.instruction.strip()
+            in proactive_user
+        )
+        assert vision_text in proactive_user
+        assert vision_text not in web_user
+        assert web_user.startswith("[当前时间: ")
+        assert proactive_user.startswith("[当前时间: ")
+        assert "| 通道: web_voice]" in web_user
+        assert "| 通道: proactive_alert]" in proactive_user
+        assert web_user.endswith("第一句")
+        assert proactive_user.endswith("主动提醒")
     finally:
         await db.close()
 
