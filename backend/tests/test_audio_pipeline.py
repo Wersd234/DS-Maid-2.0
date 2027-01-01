@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import struct
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -386,3 +387,86 @@ async def test_legacy_audio_row_migrates_canonical_fields(
     ]
     assert runtime["stt_backend"] == "faster_whisper"
     assert runtime["echo_tail_ms"] == 700
+
+
+def test_echo_gate_watchdog_releases_stuck_tts_mute(
+    make_pipeline: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("WARNING")
+    clock = FakeClock()
+    pipeline, _stt, _orchestrator, _events = make_pipeline(
+        [],
+        clock=clock,
+    )
+
+    pipeline.set_tts_playing(True)
+    assert pipeline.wait_for_state("echo_muted", 2.0)
+    clock.now = 44.0
+    assert pipeline.state == "echo_muted"
+
+    clock.now = 45.1
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and pipeline.state == "echo_muted":
+        time.sleep(0.01)
+
+    assert pipeline.state != "echo_muted"
+    assert pipeline._tts_playing is False
+    assert "watchdog" in caplog.text
+
+
+def test_ws_disconnect_unlocks_echo_gate(tmp_path: Path) -> None:
+    class FakeAudioPipeline:
+        def __init__(self) -> None:
+            self.playing = False
+            self.calls: list[bool] = []
+            self.getter: Any = None
+
+        def set_tts_playing(self, playing: bool) -> None:
+            self.playing = bool(playing)
+            self.calls.append(self.playing)
+
+        def clear_echo_gate(self) -> None:
+            self.playing = False
+            self.calls.append(False)
+
+        def set_active_playback_getter(self, getter: Any) -> None:
+            self.getter = getter
+
+    app = create_app(_settings(tmp_path))
+    with TestClient(app) as client:
+        pipeline = FakeAudioPipeline()
+        app.state.audio_pipeline = pipeline
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json(
+                {
+                    "type": "client.hello",
+                    "payload": {
+                        "client_id": "tab-playing",
+                        "render_mode": "live2d",
+                        "eco_mode": "active",
+                    },
+                }
+            )
+            websocket.send_json(
+                {
+                    "type": "audio.playback_state",
+                    "payload": {
+                        "playing": True,
+                        "message_id": "msg-1",
+                    },
+                }
+            )
+            websocket.send_json({"type": "ping", "payload": {}})
+            assert websocket.receive_json()["type"] == "pong"
+            assert pipeline.playing is True
+            assert app.state.tts_playing is True
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and pipeline.playing:
+            time.sleep(0.01)
+
+        assert pipeline.playing is False
+        assert app.state.tts_playing is False
+        assert app.state.audio_playing_clients == set()
+        assert pipeline.getter is not None

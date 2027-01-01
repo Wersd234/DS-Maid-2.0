@@ -69,8 +69,6 @@ export class AudioPlayer {
       this.callbacks.onError?.("音频加载失败");
     };
 
-    this.reportPlaying(true, payload.message_id);
-
     try {
       const context = this.ensureContext();
       if (context.state === "suspended") {
@@ -92,9 +90,10 @@ export class AudioPlayer {
       this.sampleData = new Uint8Array(analyser.fftSize);
 
       await audio.play();
-      if (this.audio !== audio) {
+      if (this.audio !== audio || this.playingMessageId === null) {
         return;
       }
+      this.reportPlaying(true, payload.message_id);
       this.startAnalyzer();
     } catch (error) {
       if (this.audio === audio) {

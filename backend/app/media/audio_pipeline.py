@@ -56,6 +56,7 @@ DEFAULT_VAD_SPEECH_MIN_MS: Final[int] = 300
 DEFAULT_MAX_SEGMENT_SEC: Final[float] = 15.0
 DEFAULT_FOLLOWUP_WINDOW_SEC: Final[float] = 10.0
 DEFAULT_ECHO_TAIL_MS: Final[int] = 500
+DEFAULT_MAX_TTS_MUTE_SEC: Final[float] = 45.0
 DEFAULT_VAD_BACKEND: Final[str] = "auto"
 DEFAULT_QUEUE_MAXSIZE: Final[int] = 200
 
@@ -152,6 +153,7 @@ class AudioPipelineConfig:
     vad_speech_min_ms: int = DEFAULT_VAD_SPEECH_MIN_MS
     followup_window_sec: float = DEFAULT_FOLLOWUP_WINDOW_SEC
     echo_tail_ms: int = DEFAULT_ECHO_TAIL_MS
+    max_tts_mute_sec: float = DEFAULT_MAX_TTS_MUTE_SEC
     max_segment_sec: float = DEFAULT_MAX_SEGMENT_SEC
     vad_backend: str = DEFAULT_VAD_BACKEND
 
@@ -218,6 +220,12 @@ class AudioPipelineConfig:
                 default=DEFAULT_ECHO_TAIL_MS,
                 minimum=0,
                 maximum=5000,
+            ),
+            max_tts_mute_sec=_clamp_float(
+                raw.get("max_tts_mute_sec"),
+                default=DEFAULT_MAX_TTS_MUTE_SEC,
+                minimum=1.0,
+                maximum=600.0,
             ),
             max_segment_sec=_clamp_float(
                 raw.get("max_segment_sec"),
@@ -997,6 +1005,7 @@ class AudioPipeline:
             Callable[[dict[str, Any]], Any] | None
         ) = None,
         queue_maxsize: int = DEFAULT_QUEUE_MAXSIZE,
+        max_tts_mute_sec: float | None = None,
     ) -> None:
         self._stream_service = stream_service
         self._orchestrator = orchestrator
@@ -1008,6 +1017,12 @@ class AudioPipeline:
         self._event_publisher = event_publisher
         self._turn_scheduler = turn_scheduler
         self._instant_reply_hook = instant_reply_hook
+        self._active_playback_getter: Callable[[], bool] | None = None
+        self._max_tts_mute_sec_override = (
+            None
+            if max_tts_mute_sec is None
+            else max(0.1, float(max_tts_mute_sec))
+        )
 
         self._config = AudioPipelineConfig()
         self._matcher = WakeWordMatcher(self._config.wake_words)
@@ -1031,6 +1046,7 @@ class AudioPipeline:
         self._state = STATE_DISABLED
         self._state_before_echo = STATE_DISABLED
         self._tts_playing = False
+        self._tts_started_at: float | None = None
         self._echo_ended_at: float | None = None
         self._followup_deadline = 0.0
         self._followup_capture = False
@@ -1054,6 +1070,20 @@ class AudioPipeline:
     def state(self) -> str:
         with self._lock:
             return self._state
+
+    @property
+    def max_tts_mute_sec(self) -> float:
+        override = self._max_tts_mute_sec_override
+        if override is not None:
+            return override
+        return float(self._config.max_tts_mute_sec)
+
+    def set_active_playback_getter(
+        self,
+        getter: Callable[[], bool] | None,
+    ) -> None:
+        """Register a callback reporting whether a client is still playing."""
+        self._active_playback_getter = getter
 
     def get_status(self) -> dict[str, Any]:
         with self._lock:
@@ -1080,7 +1110,27 @@ class AudioPipeline:
     def reload(self, config: AudioPipelineConfig) -> None:
         with self._lifecycle_lock:
             self._stop_unlocked()
+            if config.enabled and not self._has_active_playback_clients():
+                with self._lock:
+                    self._tts_playing = False
+                    self._tts_started_at = None
+                    self._echo_ended_at = None
+                    self._vad_reset_pending = True
             self._start_unlocked(config)
+
+    def _has_active_playback_clients(self) -> bool:
+        getter = self._active_playback_getter
+        if getter is None:
+            return False
+        try:
+            return bool(getter())
+        except Exception as exc:  # noqa: BLE001 - reload must not fail
+            logger.warning(
+                "Audio pipeline playback activity probe failed (%s); "
+                "treating client playback as inactive",
+                type(exc).__name__,
+            )
+            return False
 
     async def astop(self, timeout: float = 5.0) -> None:
         await asyncio.to_thread(self.stop, timeout)
@@ -1152,18 +1202,21 @@ class AudioPipeline:
                 ):
                     self._state_before_echo = self._state
                 self._tts_playing = True
+                self._tts_started_at = now
                 self._echo_ended_at = None
                 self._vad_reset_pending = True
                 if self._config.enabled and self._model_ready:
                     self._state = STATE_ECHO_MUTED
             else:
                 self._tts_playing = False
+                self._tts_started_at = None
                 self._echo_ended_at = now
 
     def clear_echo_gate(self) -> None:
         now = self._clock()
         with self._lock:
             self._tts_playing = False
+            self._tts_started_at = None
             self._echo_ended_at = None
             self._vad_reset_pending = True
             if self._state == STATE_ECHO_MUTED:
@@ -1401,6 +1454,25 @@ class AudioPipeline:
 
     def _gate_active_locked(self, now: float) -> bool:
         if self._tts_playing:
+            started_at = self._tts_started_at
+            if started_at is None:
+                started_at = now
+                self._tts_started_at = now
+            max_mute_sec = self.max_tts_mute_sec
+            if (now - started_at) > max_mute_sec:
+                logger.warning(
+                    "Echo gate watchdog auto-released TTS mute after "
+                    "%.1fs (limit %.1fs)",
+                    now - started_at,
+                    max_mute_sec,
+                )
+                self._tts_playing = False
+                self._tts_started_at = None
+                self._echo_ended_at = None
+                self._vad_reset_pending = True
+                if self._state == STATE_ECHO_MUTED:
+                    self._restore_state_locked(now)
+                return False
             return True
         if self._echo_ended_at is None:
             return False

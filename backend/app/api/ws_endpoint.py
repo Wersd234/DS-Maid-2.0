@@ -19,6 +19,14 @@ def _sync_active_clients(app: Any) -> None:
         app.state.active_visual_clients = manager.active_visual_clients
 
 
+def _audio_playing_clients(app: Any) -> set[str]:
+    clients = getattr(app.state, "audio_playing_clients", None)
+    if not isinstance(clients, set):
+        clients = set()
+        app.state.audio_playing_clients = clients
+    return clients
+
+
 async def _send_error(
     ws_manager: WSManager,
     client_id: str,
@@ -40,6 +48,11 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     orchestrator = getattr(app.state, "orchestrator", None)
     avatar_plugin = getattr(app.state, "avatar_plugin", None)
     audio_pipeline = getattr(app.state, "audio_pipeline", None)
+    if audio_pipeline is not None:
+        setter = getattr(audio_pipeline, "set_active_playback_getter", None)
+        if callable(setter):
+            setter(ws_manager.is_tts_playing)
+    playing_clients = _audio_playing_clients(app)
 
     await websocket.accept()
     connection = await ws_manager.connect(websocket)
@@ -193,6 +206,10 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         "audio.playback_state.playing 必须是布尔值",
                     )
                     continue
+                if playing:
+                    playing_clients.add(connection.client_id)
+                else:
+                    playing_clients.discard(connection.client_id)
                 await ws_manager.set_audio_playback(
                     connection.client_id,
                     playing,
@@ -206,6 +223,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     audio_pipeline.set_tts_playing(aggregate_playing)
 
             elif event_type == "audio.interrupt":
+                playing_clients.discard(connection.client_id)
                 await ws_manager.clear_audio_playback(
                     connection.client_id
                 )
@@ -269,5 +287,15 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     except WebSocketDisconnect:
         pass
     finally:
+        was_playing = connection.client_id in playing_clients
+        playing_clients.discard(connection.client_id)
         await ws_manager.disconnect(connection.client_id)
         _sync_active_clients(app)
+        if (
+            was_playing
+            and not playing_clients
+            and not ws_manager.is_tts_playing()
+        ):
+            app.state.tts_playing = False
+            if audio_pipeline is not None:
+                audio_pipeline.set_tts_playing(False)
