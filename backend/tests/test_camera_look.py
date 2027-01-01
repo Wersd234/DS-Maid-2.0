@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import builtins
 import io
+import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -12,6 +15,8 @@ from typing import Any
 import pytest
 from PIL import Image
 
+import app.tools.camera_plugin as camera_plugin_module
+from app.agent.orchestrator import MAX_TOOL_ROUNDS
 from app.tools.camera_plugin import CameraPlugin
 from app.tools.registry import RiskLevel, ToolRegistry
 
@@ -31,11 +36,13 @@ class FakeStream:
         enabled: bool = True,
         connected: bool = True,
         frame_age_s: float | None = 0.12,
+        last_frame_ts: float | None = None,
     ) -> None:
         self.jpeg = _jpeg() if jpeg is None else jpeg
         self.is_enabled = enabled
         self.is_connected = connected
         self.frame_age_s = frame_age_s
+        self.last_frame_ts = last_frame_ts
 
     def get_status(self) -> dict[str, Any]:
         return {
@@ -43,6 +50,7 @@ class FakeStream:
             "connected": self.is_connected,
             "fps": 15.0,
             "last_frame_age_s": self.frame_age_s,
+            "last_frame_ts": self.last_frame_ts,
             "rtsp_url": "rtsp://admin:****@camera/stream",
         }
 
@@ -53,8 +61,39 @@ class FakeStream:
 class FakeHik:
     mode = "linux_sdk"
 
+    def __init__(
+        self,
+        stream: FakeStream | None = None,
+        *,
+        refresh_frame: bool = True,
+    ) -> None:
+        self.stream = stream
+        self.refresh_frame = refresh_frame
+        self.move_calls: list[tuple[str, int, int]] = []
+
     def status(self) -> dict[str, Any]:
         return {"mode": "linux_sdk", "available": True}
+
+    async def move(
+        self,
+        direction: str,
+        *,
+        duration_ms: int = 500,
+        speed: int = 4,
+    ) -> dict[str, Any]:
+        self.move_calls.append((direction, duration_ms, speed))
+        if self.stream is not None and self.refresh_frame:
+            base_ts = self.stream.last_frame_ts
+            self.stream.last_frame_ts = (
+                101.0 if base_ts is None else base_ts + 1.0
+            )
+        return {
+            "status": "ok",
+            "direction": direction,
+            "duration_ms": duration_ms,
+            "speed": speed,
+            "mode": "linux_sdk",
+        }
 
 
 class FakeVision:
@@ -125,6 +164,17 @@ def _plugin(
     registry = ToolRegistry()
     camera.register(registry)
     return camera, client, registry
+
+
+def _target_json(**overrides: Any) -> str:
+    payload: dict[str, Any] = {
+        "description": "桌上有一只水杯。",
+        "target_visible": "partial",
+        "target_position": "bottom",
+        "offset_level": "medium",
+    }
+    payload.update(overrides)
+    return json.dumps(payload, ensure_ascii=False)
 
 
 @pytest.mark.asyncio
@@ -229,3 +279,221 @@ async def test_camera_look_degrades_when_no_frame_or_vlm_fails() -> None:
     assert result["status"] == "error"
     assert result["ok"] is False
     assert "画面识别失败" in result["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("visible", "position", "offset", "expected"),
+    [
+        (
+            "partial",
+            "bottom",
+            "medium",
+            {"direction": "down", "duration_ms": 650, "speed": 4},
+        ),
+        (
+            "partial",
+            "right",
+            "large",
+            {"direction": "right", "duration_ms": 1100, "speed": 5},
+        ),
+        (
+            "partial",
+            "top_left",
+            "slight",
+            {"direction": "up_left", "duration_ms": 350, "speed": 3},
+        ),
+        (
+            "partial",
+            "bottom_right",
+            "large",
+            {"direction": "down_right", "duration_ms": 1100, "speed": 5},
+        ),
+        ("partial", "center", "medium", None),
+        ("full", "bottom", "none", None),
+        ("none", "unknown", "large", None),
+    ],
+)
+async def test_camera_look_target_parses_grid_and_suggests_move(
+    visible: str,
+    position: str,
+    offset: str,
+    expected: dict[str, Any] | None,
+) -> None:
+    llm = FakeLLM(
+        text=_target_json(
+            target_visible=visible,
+            target_position=position,
+            offset_level=offset,
+        )
+    )
+    camera, llm, registry = _plugin(llm=llm)
+
+    result = await registry.call_tool(
+        "camera_look",
+        {"question": "桌面在哪里", "target": "桌面"},
+    )
+
+    assert result["status"] == "ok"
+    assert result["target"] == "桌面"
+    assert result["target_visible"] == visible
+    assert result["target_position"] == position
+    assert result["offset_level"] == offset
+    assert result["suggested_move"] == expected
+    assert result["description"] == "桌上有一只水杯。"
+    assert result["target_parse_degraded"] is False
+    call = llm.calls[0]
+    assert call["max_tokens"] == 300
+    prompt = call["messages"][1]["content"][0]["text"]
+    assert "桌面" in prompt
+    assert "target_visible" in prompt
+    assert "JSON" in prompt
+
+
+@pytest.mark.asyncio
+async def test_camera_look_target_degrades_when_vlm_returns_text() -> None:
+    raw = "桌上有红茶和键盘，屋里关着灯。"
+    camera, llm, _ = _plugin(llm=FakeLLM(text=raw))
+
+    result = await camera.camera_look(
+        {"question": "看看桌子", "target": "桌面"}
+    )
+
+    assert result["status"] == "ok"
+    assert result["ok"] is True
+    assert result["description"] == raw
+    assert result["text"] == raw
+    assert result["target"] == "桌面"
+    assert result["target_visible"] is None
+    assert result["target_position"] is None
+    assert result["offset_level"] is None
+    assert result["suggested_move"] is None
+    assert result["target_parse_degraded"] is True
+    assert llm.calls[0]["max_tokens"] == 300
+
+
+@pytest.mark.asyncio
+async def test_camera_look_target_accepts_fenced_json() -> None:
+    fenced = "```json\n" + _target_json() + "\n```"
+    camera, _, _ = _plugin(llm=FakeLLM(text=fenced))
+
+    result = await camera.camera_look(
+        {"question": "看看桌子", "target": "桌面"}
+    )
+
+    assert result["status"] == "ok"
+    assert result["target_visible"] == "partial"
+    assert result["suggested_move"] == {
+        "direction": "down",
+        "duration_ms": 650,
+        "speed": 4,
+    }
+    assert result["target_parse_degraded"] is False
+
+
+@pytest.mark.asyncio
+async def test_camera_ptz_move_waits_duration_and_frame_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+
+    async def _fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(
+        camera_plugin_module,
+        "_async_sleep",
+        _fake_sleep,
+    )
+    stream = FakeStream(last_frame_ts=100.0)
+    hik = FakeHik(stream, refresh_frame=True)
+    camera = CameraPlugin(stream, hik)
+
+    result = await camera.camera_ptz_move(
+        {"direction": "down", "duration_ms": 650, "speed": 4}
+    )
+
+    assert hik.move_calls == [("down", 650, 4)]
+    assert sleeps == [pytest.approx(1.25)]
+    assert result["settle_wait_s"] == pytest.approx(1.25)
+    assert result["frame_refreshed"] is True
+
+
+@pytest.mark.asyncio
+async def test_camera_ptz_move_frame_refresh_wait_is_capped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+
+    async def _fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(
+        camera_plugin_module,
+        "_async_sleep",
+        _fake_sleep,
+    )
+    stream = FakeStream(last_frame_ts=100.0)
+    hik = FakeHik(stream, refresh_frame=False)
+    camera = CameraPlugin(stream, hik)
+
+    result = await camera.camera_ptz_move(
+        {"direction": "left", "duration_ms": 100, "speed": 4}
+    )
+
+    assert len(sleeps) == 9
+    assert sum(sleeps) == pytest.approx(1.5)
+    assert result["settle_wait_s"] == pytest.approx(1.5)
+    assert result["frame_refreshed"] is False
+
+
+@pytest.mark.asyncio
+async def test_camera_ptz_move_settle_wait_does_not_block_loop() -> None:
+    stream = FakeStream(last_frame_ts=100.0)
+    hik = FakeHik(stream, refresh_frame=True)
+    camera = CameraPlugin(stream, hik)
+    ticks = 0
+    stop = asyncio.Event()
+
+    async def _ticker() -> None:
+        nonlocal ticks
+        while not stop.is_set():
+            ticks += 1
+            await asyncio.sleep(0.005)
+
+    ticker = asyncio.create_task(_ticker())
+    try:
+        result = await camera.camera_ptz_move(
+            {"direction": "right", "duration_ms": 300, "speed": 4},
+            settle_delay_s=0.05,
+        )
+    finally:
+        stop.set()
+        await ticker
+
+    assert result["settle_wait_s"] == pytest.approx(0.05)
+    assert result["frame_refreshed"] is True
+    assert ticks >= 1
+
+
+@pytest.mark.asyncio
+async def test_camera_ptz_move_settle_delay_zero_skips_wait() -> None:
+    stream = FakeStream(last_frame_ts=100.0)
+    hik = FakeHik(stream, refresh_frame=False)
+    camera = CameraPlugin(stream, hik)
+    started = time.monotonic()
+
+    result = await camera.camera_ptz_move(
+        {"direction": "left", "duration_ms": 3000, "speed": 4},
+        settle_delay_s=0,
+    )
+
+    assert time.monotonic() - started < 0.5
+    assert result["settle_wait_s"] == 0.0
+    assert result["frame_refreshed"] is False
+
+
+def test_max_tool_rounds_supports_multi_step_camera_search() -> None:
+    assert MAX_TOOL_ROUNDS >= 10

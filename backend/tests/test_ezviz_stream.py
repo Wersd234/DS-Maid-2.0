@@ -483,7 +483,11 @@ async def test_camera_plugin_tools() -> None:
         async def set_preset(self, preset_index: int) -> dict[str, object]:
             return {"status": "ok", "preset_index": preset_index}
 
-    plugin = CameraPlugin(FakeStream(), FakeHik())  # type: ignore[arg-type]
+    plugin = CameraPlugin(  # type: ignore[arg-type]
+        FakeStream(),
+        FakeHik(),
+        settle_delay_s=0,
+    )
     registry = ToolRegistry()
     plugin.register(registry)
     assert registry.get("camera_status") is not None

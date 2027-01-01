@@ -43,7 +43,7 @@ from app.tools.registry import RiskLevel, ToolRegistry
 
 logger = logging.getLogger(__name__)
 
-MAX_TOOL_ROUNDS: Final[int] = 5
+MAX_TOOL_ROUNDS: Final[int] = 10
 DEFAULT_CONFIRM_TIMEOUT_S: Final[float] = 120.0
 
 _WEEKDAY_NAMES: Final[tuple[str, ...]] = (

@@ -8,8 +8,10 @@ bridge token.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
+import json
 from collections.abc import Callable, Mapping
 from typing import Any, Final
 
@@ -22,6 +24,46 @@ PLUGIN_ID: Final[str] = "ezviz"
 DEFAULT_LOOK_QUESTION: Final[str] = (
     "请客观描述当前画面里的人、宠物、物体和环境状态"
 )
+
+_TARGET_VISIBLE_VALUES: Final[frozenset[str]] = frozenset(
+    {"full", "partial", "none"}
+)
+_TARGET_POSITION_VALUES: Final[frozenset[str]] = frozenset(
+    {
+        "center",
+        "top",
+        "bottom",
+        "left",
+        "right",
+        "top_left",
+        "top_right",
+        "bottom_left",
+        "bottom_right",
+        "unknown",
+    }
+)
+_OFFSET_LEVEL_VALUES: Final[frozenset[str]] = frozenset(
+    {"none", "slight", "medium", "large"}
+)
+_POSITION_DIRECTIONS: Final[dict[str, str]] = {
+    "top": "up",
+    "bottom": "down",
+    "left": "left",
+    "right": "right",
+    "top_left": "up_left",
+    "top_right": "up_right",
+    "bottom_left": "down_left",
+    "bottom_right": "down_right",
+}
+_OFFSET_MOVES: Final[dict[str, tuple[int, int]]] = {
+    "slight": (350, 3),
+    "medium": (650, 4),
+    "large": (1100, 5),
+}
+_PTZ_SETTLE_BUFFER_S: Final[float] = 0.6
+_FRAME_REFRESH_TIMEOUT_S: Final[float] = 0.8
+_FRAME_REFRESH_POLL_S: Final[float] = 0.1
+_async_sleep = asyncio.sleep
 
 _STATUS_SCHEMA: Final[dict[str, Any]] = {
     "type": "object",
@@ -134,6 +176,15 @@ _CAMERA_LOOK_SCHEMA: Final[dict[str, Any]] = {
             "default": DEFAULT_LOOK_QUESTION,
             "description": "关于当前画面的观察问题。",
         },
+        "target": {
+            "type": "string",
+            "maxLength": 100,
+            "default": "",
+            "description": (
+                "可选：要寻找并居中的目标（如桌面、水杯、狗狗、床）。"
+                "传入后会返回目标可见性、九宫格位置、偏移等级和 suggested_move。"
+            ),
+        },
     },
     "additionalProperties": False,
 }
@@ -154,6 +205,7 @@ class CameraPlugin:
         llm_client: Any | None = None,
         llm_client_getter: Callable[[], Any] | None = None,
         vision_pipeline: Any | None = None,
+        settle_delay_s: float | None = None,
     ) -> None:
         self.stream = stream_service
         self.hik = hik_controller
@@ -162,6 +214,11 @@ class CameraPlugin:
         self.llm_client = llm_client
         self.llm_client_getter = llm_client_getter
         self.vision_pipeline = vision_pipeline
+        self.settle_delay_s = (
+            None
+            if settle_delay_s is None
+            else max(0.0, float(settle_delay_s))
+        )
 
     def register(
         self,
@@ -263,7 +320,9 @@ class CameraPlugin:
                 description=(
                     "Look at the newest in-memory EZVIZ frame with a single "
                     "CPU-safe vision request. Read-only; never writes images "
-                    "to disk and never changes the main chat model."
+                    "to disk and never changes the main chat model. With "
+                    "target set, also returns spatial target visibility and "
+                    "a suggested PTZ move to center it."
                 ),
                 parameters_schema=_CAMERA_LOOK_SCHEMA,
                 default_risk=RiskLevel.L1,
@@ -323,19 +382,85 @@ class CameraPlugin:
     async def camera_ptz_move(
         self,
         arguments: dict[str, Any],
+        *,
+        settle_delay_s: float | None = None,
     ) -> dict[str, Any]:
         direction = str(arguments.get("direction") or "").strip().lower()
         duration_ms = arguments.get("duration_ms", 800)
         speed = arguments.get("speed", 4)
+        before_ts = self._current_frame_ts()
         result = await self.hik.move(
             direction,
             duration_ms=duration_ms,
             speed=speed,
         )
-        return {
+        payload = {
             **result,
             "ptz_mode": self.hik.mode,
         }
+        if result.get("status") == "ok":
+            try:
+                effective_duration_ms = int(
+                    result.get("duration_ms", duration_ms)
+                )
+            except (TypeError, ValueError):
+                effective_duration_ms = 800
+            wait_s, refreshed = await self._wait_for_ptz_settle(
+                effective_duration_ms,
+                before_ts=before_ts,
+                settle_delay_s=settle_delay_s,
+            )
+            payload["settle_wait_s"] = round(wait_s, 3)
+            payload["frame_refreshed"] = refreshed
+        return payload
+
+    def _current_frame_ts(self) -> Any | None:
+        try:
+            status = self.stream.get_status()
+        except Exception:  # noqa: BLE001 - settle wait is best effort
+            return None
+        if not isinstance(status, Mapping):
+            return None
+        return status.get("last_frame_ts")
+
+    def _frame_refreshed(self, before_ts: Any | None) -> bool:
+        if before_ts is None:
+            return False
+        current_ts = self._current_frame_ts()
+        return current_ts is not None and current_ts != before_ts
+
+    async def _wait_for_ptz_settle(
+        self,
+        duration_ms: int,
+        *,
+        before_ts: Any | None,
+        settle_delay_s: float | None,
+    ) -> tuple[float, bool]:
+        """Wait non-blockingly until the PTZ move and fresh frame settle."""
+        override = (
+            settle_delay_s if settle_delay_s is not None else self.settle_delay_s
+        )
+        delay_s = (
+            max(0.0, float(override))
+            if override is not None
+            else max(0.0, duration_ms / 1000.0) + _PTZ_SETTLE_BUFFER_S
+        )
+        if delay_s <= 0.0:
+            return 0.0, False
+        await _async_sleep(delay_s)
+        waited_s = delay_s
+        if before_ts is None:
+            return waited_s, False
+        if self._frame_refreshed(before_ts):
+            return waited_s, True
+        refresh_deadline = waited_s + _FRAME_REFRESH_TIMEOUT_S
+        while waited_s < refresh_deadline:
+            step_s = min(_FRAME_REFRESH_POLL_S, refresh_deadline - waited_s)
+            await _async_sleep(step_s)
+            waited_s += step_s
+            if self._frame_refreshed(before_ts):
+                return waited_s, True
+        return waited_s, False
 
     async def camera_set_preset(
         self,
@@ -421,6 +546,7 @@ class CameraPlugin:
         question = str(
             arguments.get("question") or DEFAULT_LOOK_QUESTION
         ).strip() or DEFAULT_LOOK_QUESTION
+        target = str(arguments.get("target") or "").strip()[:100]
         try:
             stream = self.stream.get_status()
         except Exception:  # noqa: BLE001 - status must stay read-only
@@ -499,6 +625,11 @@ class CameraPlugin:
                 "ok": False,
                 "message": "当前聊天模型未配置，无法看图",
             }
+        prompt = (
+            _build_target_prompt(question, target)
+            if target
+            else question
+        )
         try:
             result = await client.complete(
                 [
@@ -512,7 +643,7 @@ class CameraPlugin:
                     {
                         "role": "user",
                         "content": [
-                            {"type": "text", "text": question},
+                            {"type": "text", "text": prompt},
                             {
                                 "type": "image_url",
                                 "image_url": {"url": data_uri},
@@ -521,10 +652,10 @@ class CameraPlugin:
                     },
                 ],
                 model=target_model,
-                max_tokens=200,
+                max_tokens=300 if target else 200,
                 timeout=20.0,
             )
-            description = str(
+            raw_text = str(
                 getattr(result, "text", "") or ""
             ).strip()
         except Exception as exc:  # noqa: BLE001 - VLM failure is readable
@@ -537,12 +668,43 @@ class CameraPlugin:
                     "或请求超时"
                 ),
             }
-        if not description:
+        if not raw_text:
             return {
                 "status": "error",
                 "ok": False,
                 "message": "视觉模型没有返回画面描述",
             }
+        description = raw_text
+        target_info: dict[str, Any] = {
+            "target": target,
+            "suggested_move": None,
+        }
+        if target:
+            parsed = _parse_target_analysis(raw_text)
+            if parsed is None:
+                target_info.update(
+                    {
+                        "target_visible": None,
+                        "target_position": None,
+                        "offset_level": None,
+                        "target_parse_degraded": True,
+                    }
+                )
+            else:
+                description = parsed["description"]
+                target_info.update(
+                    {
+                        "target_visible": parsed["target_visible"],
+                        "target_position": parsed["target_position"],
+                        "offset_level": parsed["offset_level"],
+                        "suggested_move": _suggested_move(
+                            parsed["target_visible"],
+                            parsed["target_position"],
+                            parsed["offset_level"],
+                        ),
+                        "target_parse_degraded": False,
+                    }
+                )
         vision_status: dict[str, Any] = {}
         if self.vision_pipeline is not None:
             try:
@@ -552,7 +714,7 @@ class CameraPlugin:
             except Exception:  # noqa: BLE001 - optional night flag
                 vision_status = {}
         frame_age = stream.get("last_frame_age_s")
-        return {
+        payload = {
             "status": "ok",
             "ok": True,
             "description": description,
@@ -565,6 +727,112 @@ class CameraPlugin:
             "image_width": width,
             "image_height": height,
         }
+        payload.update(target_info)
+        return payload
+
+
+def _build_target_prompt(question: str, target: str) -> str:
+    return (
+        f"{question}\n\n"
+        f"请只观察目标「{target}」，并且只输出一个简洁的 JSON 对象，"
+        "不要输出 Markdown 代码块或任何额外解释。格式：\n"
+        '{"description": "客观画面描述", '
+        '"target_visible": "full|partial|none", '
+        '"target_position": "center|top|bottom|left|right|top_left|'
+        'top_right|bottom_left|bottom_right|unknown", '
+        '"offset_level": "none|slight|medium|large"}\n'
+        "target_visible: full=目标已在画面中央清晰看全；"
+        "partial=只露出一角或位于边缘，需要转动居中；"
+        "none=当前视野完全没看到目标。"
+        "target_position 为目标在当前画面中的九宫格位置；"
+        "offset_level 为目标偏离画面中心的程度，"
+        "目标居中或完整看清时填 none。"
+    )
+
+
+def _strip_code_fence(text: str) -> str:
+    stripped = text.strip()
+    if not stripped.startswith("```"):
+        return stripped
+    newline = stripped.find("\n")
+    if newline == -1:
+        return stripped
+    body = stripped[newline + 1 :]
+    if body.rstrip().endswith("```"):
+        body = body.rstrip()[:-3]
+    return body.strip()
+
+
+def _load_json_object(raw_text: str) -> dict[str, Any] | None:
+    text = raw_text.strip()
+    if not text:
+        return None
+    candidates = [_strip_code_fence(text)]
+    if candidates[0] != text:
+        candidates.append(text)
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        candidates.append(text[start : end + 1])
+    for candidate in candidates:
+        try:
+            payload = json.loads(candidate)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            continue
+        if isinstance(payload, dict):
+            return payload
+    return None
+
+
+def _parse_target_analysis(raw_text: str) -> dict[str, str] | None:
+    payload = _load_json_object(raw_text)
+    if payload is None:
+        return None
+    description = payload.get("description")
+    if not isinstance(description, str) or not description.strip():
+        return None
+    target_visible = str(
+        payload.get("target_visible") or ""
+    ).strip().lower()
+    if target_visible not in _TARGET_VISIBLE_VALUES:
+        return None
+    target_position = str(
+        payload.get("target_position") or "unknown"
+    ).strip().lower()
+    if target_position not in _TARGET_POSITION_VALUES:
+        target_position = "unknown"
+    offset_level = str(
+        payload.get("offset_level") or "none"
+    ).strip().lower()
+    if offset_level not in _OFFSET_LEVEL_VALUES:
+        offset_level = "none"
+    return {
+        "description": description.strip(),
+        "target_visible": target_visible,
+        "target_position": target_position,
+        "offset_level": offset_level,
+    }
+
+
+def _suggested_move(
+    target_visible: str,
+    target_position: str,
+    offset_level: str,
+) -> dict[str, Any] | None:
+    if target_visible in {"full", "none"}:
+        return None
+    direction = _POSITION_DIRECTIONS.get(target_position)
+    if direction is None:
+        return None
+    move = _OFFSET_MOVES.get(offset_level)
+    if move is None:
+        return None
+    duration_ms, speed = move
+    return {
+        "direction": direction,
+        "duration_ms": duration_ms,
+        "speed": speed,
+    }
 
 
 def _jpeg_data_uri(jpeg: bytes) -> tuple[str, int, int]:
