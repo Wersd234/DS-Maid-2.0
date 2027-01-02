@@ -1,0 +1,108 @@
+name: deepseek-maid
+
+services:
+  maid-web:
+    image: ghcr.io/wersd234/ds-maid-web:latest
+    pull_policy: always
+    container_name: deepseek-maid-web
+    ports:
+      - "${MAID_PORT:-8080}:80"
+    depends_on:
+      maid-core:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - maid-net
+
+  maid-core:
+    image: ghcr.io/wersd234/ds-maid-core:latest
+    pull_policy: always
+    container_name: deepseek-maid-core
+    env_file:
+      - path: .env
+        required: false
+      - path: stack.env
+        required: false
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - MAID_MASTER_KEY=${MAID_MASTER_KEY:-}
+      - DEFAULT_LLM_BASE_URL=${DEFAULT_LLM_BASE_URL:-http://host.docker.internal:11434/v1}
+      - DEFAULT_LLM_API_KEY=${DEFAULT_LLM_API_KEY:-ollama}
+      - DEFAULT_LLM_MODEL=${DEFAULT_LLM_MODEL:-qwen2.5:14b}
+      - JINGJING_TTS_BASE_URL=${JINGJING_TTS_BASE_URL:-http://host.docker.internal:8772/v1/audio/speech}
+      - JINGJING_TTS_DEFAULT_REF=${JINGJING_TTS_DEFAULT_REF:-xie}
+      - JINGJING_TTS_CFG_SCALE=${JINGJING_TTS_CFG_SCALE:-2.0}
+      - BREEZE_API_KEY=${BREEZE_API_KEY:-}
+      - JINGJING_QWEN_API_KEY=${JINGJING_QWEN_API_KEY:-}
+      - EZVIZ_IP=${EZVIZ_IP:-}
+      - EZVIZ_USER=${EZVIZ_USER:-admin}
+      - EZVIZ_VERIFICATION_CODE=${EZVIZ_VERIFICATION_CODE:-}
+      - HIK_BRIDGE_URL=${HIK_BRIDGE_URL:-http://host.docker.internal:8001}
+      - HIK_BRIDGE_TOKEN=${HIK_BRIDGE_TOKEN:-}
+      - HIK_SDK_DIR=${HIK_SDK_DIR:-/app/sdk}
+      - DOCKER_PROXY_URL=${DOCKER_PROXY_URL:-http://docker-socket-proxy:2375}
+      - ENABLE_AUDIO_WAKE=${ENABLE_AUDIO_WAKE:-false}
+      - ENABLE_VISION=${ENABLE_VISION:-false}
+      - VISION_SAMPLE_INTERVAL_SEC=${VISION_SAMPLE_INTERVAL_SEC:-15}
+      - VISION_SEDENTARY_THRESHOLD_MIN=${VISION_SEDENTARY_THRESHOLD_MIN:-60}
+      - VISION_FRAME_MAX_AGE_SEC=${VISION_FRAME_MAX_AGE_SEC:-30}
+      - VISION_PRESENCE_DEBOUNCE_SAMPLES=${VISION_PRESENCE_DEBOUNCE_SAMPLES:-2}
+      - VISION_DETECTOR_MODEL=${VISION_DETECTOR_MODEL:-}
+      - PROACTIVE_COOLDOWN_MIN=${PROACTIVE_COOLDOWN_MIN:-60}
+      - PROACTIVE_RETURN_GREETING_MIN=${PROACTIVE_RETURN_GREETING_MIN:-30}
+      - PROACTIVE_LATE_NIGHT_START=${PROACTIVE_LATE_NIGHT_START:-00:30}
+      - PROACTIVE_LATE_NIGHT_END=${PROACTIVE_LATE_NIGHT_END:-05:00}
+      - PROACTIVE_GPU_TEMP_C=${PROACTIVE_GPU_TEMP_C:-85}
+      - PROACTIVE_CPU_TEMP_C=${PROACTIVE_CPU_TEMP_C:-90}
+      - PROACTIVE_MEMORY_PERCENT=${PROACTIVE_MEMORY_PERCENT:-95}
+      - PROACTIVE_POWER_WATTS=${PROACTIVE_POWER_WATTS:-1200}
+      - DATA_DIR=/app/data
+      - CHARACTER_CARDS_DIR=/app/character_cards
+      - ASSETS_DIR=/app/assets
+      - MODELS_CACHE_DIR=/app/models_cache
+      - HOST_PROC=/host/proc
+      - HOST_SYS=/host/sys
+      - HOST_ROOTFS=/host/rootfs
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ${DATA_ROOT:-./data}/db:/app/data/db
+      - ${DATA_ROOT:-./data}/character_cards:/app/character_cards
+      - ${DATA_ROOT:-./data}/assets:/app/assets
+      - ${DATA_ROOT:-./data}/models_cache:/app/models_cache
+      # T13 CPU STT/VAD models (e.g. SenseVoiceSmall int8, Silero VAD,
+      # faster-whisper). Never bake model weights into the image.
+      - ${DATA_ROOT:-./data}/models:/app/data/models
+      # T14 10s reference masters for jingjing-voice Breeze TTS
+      # (ref_jing_xie_10s.wav / ref_jing_10s.wav). Copied from the
+      # jingjing-voice repo; never commit third-party audio.
+      - ${DATA_ROOT:-./data}/tts_refs:/app/data/tts_refs:ro
+      # Optional Linux x64 HCNetSDK (libhcnetsdk.so + HCNetSDKCom/).
+      # Without it the backend automatically falls back to the Windows bridge
+      # or rtsp_only mode. Place the SDK in ./data/sdk/linux64 on the host.
+      - ${DATA_ROOT:-./data}/sdk/linux64:/app/sdk:ro
+      # Linux 宿主机只读硬件探针不放在默认编排里，避免 Windows Docker Desktop
+      # 挂载 /proc、/sys 时出现路径异常。需要使用宿主机探针时叠加：
+      #   docker compose -f docker-compose.portainer.yml -f docker-compose.host-probe.yml up -d
+      # 未挂载时 config.py 会自动回退到容器自身的 /proc、/sys。
+    restart: unless-stopped
+    networks:
+      - maid-net
+
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:latest
+    container_name: deepseek-maid-docker-proxy
+    profiles: ["harness-docker"]
+    environment:
+      - CONTAINERS=1
+      - INFO=1
+      - POST=0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    restart: unless-stopped
+    networks:
+      - maid-net
+
+networks:
+  maid-net:
+    driver: bridge
